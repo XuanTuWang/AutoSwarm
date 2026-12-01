@@ -60,8 +60,7 @@ def _page(records, selected, title, cursor, thread_id=None):
     # An empty provider list also includes this account's threads from a previous model provider.
     params = {"currentAccountOnly": True, "archived": False, "cwd": cwd_filter, "modelProviders": [],
               "sortKey": "updated_at", "limit": 50}
-    if title:
-        params["searchTerm"] = title
+    # Native searchTerm can discard case variants before our literal casefold match.
     try:
         with _Lines(command) as lines:
             init = _rpc(lines, 1, "initialize", {"clientInfo": {"name": "autoswarm", "version": __version__}})

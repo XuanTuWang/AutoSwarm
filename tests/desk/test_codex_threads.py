@@ -30,6 +30,8 @@ for line in sys.stdin:
         continue
     elif method == "thread/list":
         result = fixture["pages"][value["params"].get("cursor", "first")]
+        if "searchTerm" in value["params"]:
+            result["data"] = [row for row in result["data"] if value["params"]["searchTerm"] in (row.get("name") or "")]
     else:
         raise AssertionError(method)
     print(json.dumps({"id": value["id"], "result": result}), flush=True)
@@ -75,7 +77,7 @@ class CodexThreadTests(unittest.TestCase):
         queries = [r["params"] for r in self.requests() if r["method"] == "thread/list"]
         self.assertEqual([q.get("cursor") for q in queries], [None, "offset", "last"])
         self.assertTrue(all(q["currentAccountOnly"] and "useStateDbOnly" not in q and q["archived"] is False
-                            and q["cwd"] == str(self.workspace) and q["searchTerm"] == "bill"
+                            and q["cwd"] == str(self.workspace) and "searchTerm" not in q
                             and q["modelProviders"] == [] for q in queries))
 
     def test_exact_id_is_revalidated_and_untitled_thread_never_uses_preview(self):

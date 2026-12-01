@@ -286,10 +286,8 @@ def native_queue_step(records, path):
             if entry["state"] == "queued":
                 scope, provider, thread_id = entry["workspace"], entry["provider"], entry["thread_id"]
                 with _session_lock(records, provider, thread_id):
-                    source = messages.agent(records, entry["sender"])
-                    source_scope = source.get("workspace") or (source.get("parent") or {}).get("workspace")
-                    if (source["agent_id"] != entry["sender"] or source.get("call_id") or source.get("desk_controller")
-                            or (source_scope and str(Path(source_scope).resolve()) != scope)):
+                    source = handoff._sender(records, entry["sender"], scope)
+                    if source.get("call_id"):
                         raise SwarmError("peer_not_allowed", "The sender cannot address this project conversation")
                     claimed, visible = _bindings(records, scope, provider, source)
                     agent_id = entry.get("agent_id")

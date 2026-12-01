@@ -8,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from autoswarm import engine, handoff, handoff_queue, messages
-from autoswarm.records import Records, SwarmError, write_json
+from autoswarm import engine, handoff, handoff_queue, managed_handoff, messages
+from autoswarm.records import Records, SwarmError, read_json, write_json
 
 
 THREAD = "00000000-0000-4000-8000-000000000123"
@@ -100,6 +100,59 @@ class ProjectHandoffTests(unittest.TestCase):
             self.send()
         self.assertEqual(denied.exception.code, "peer_not_allowed")
         self.assertFalse(self.trace.exists())
+
+    def test_resumed_native_worker_keeps_its_identity_without_a_runner_pid(self):
+        worker = "call_" + "3" * 32
+        owner = "main_" + "8" * 32
+        task = {"provider": "claude-code", "workspace": str(self.workspace), "call_id": worker,
+                "agent_id": worker, "controller_id": owner}
+        directory = self.records.call(worker)
+        write_json(directory / "task.json", task)
+        write_json(directory / "handle.json", {"native_session_id": "synthetic-worker"})
+        index = messages.agent_path(self.records, worker) / "agent.json"
+        write_json(index, {"agent_id": worker, "call_id": worker, "owner_id": owner})
+        with patch.dict(os.environ, {"CLAUDE_SESSION_ID": "synthetic-worker"}), patch.object(engine, "start_call") as launch:
+            for finished in (False, True):
+                if finished:
+                    write_json(directory / "result.json", {"native_session_id": "synthetic-worker", "outcome": "completed"})
+                with self.subTest(finished=finished):
+                    source, _ = handoff._source(self.records, str(self.workspace), create=False)
+                    self.assertEqual(source["agent_id"], worker)
+                    with self.assertRaises(SwarmError) as denied:
+                        self.send()
+                    self.assertEqual(denied.exception.code, "peer_not_allowed")
+            write_json(index, {"agent_id": worker, "call_id": None, "owner_id": owner})
+            with self.assertRaises(SwarmError):
+                handoff._source(self.records, str(self.workspace))
+            launch.assert_not_called()
+
+    def test_background_handoffs_stop_if_the_original_host_is_now_managed(self):
+        scope = str(self.workspace)
+        with patch.dict(os.environ, {"CLAUDE_SESSION_ID": "adopted-caller"}):
+            source, _ = handoff._source(self.records, scope)
+            busy = SwarmError("native_session_busy", "Fixture holds the destination")
+            with patch.object(handoff, "_dispatch", side_effect=busy):
+                codex = self.send()
+            selected = {"workspace": scope, "id": "other-target"}
+            with patch("autoswarm.native_handoff_threads.require_thread", return_value=selected), \
+                 patch("autoswarm.native_handoff_threads.dispatch", side_effect=busy):
+                native = managed_handoff.send(self.records, scope, selected["id"], "Follow up",
+                                               provider="dsh", request_id="dsh-1")
+        self.assertEqual((codex["state"], native["state"]), ("queued", "queued"))
+        worker, owner = "call_" + "7" * 32, "main_" + "5" * 32
+        write_json(self.records.call(worker) / "task.json", {"provider": "claude-code", "workspace": scope,
+                   "call_id": worker, "agent_id": worker, "controller_id": owner, "native_session_id": "adopted-caller"})
+        write_json(messages.agent_path(self.records, worker) / "agent.json",
+                   {"agent_id": worker, "call_id": worker, "owner_id": owner})
+        with patch.object(engine, "start_call") as launch:
+            for bucket, receipt, step in (("handoffs", codex, handoff_queue._step),
+                                          ("managed-handoffs", native, managed_handoff.native_queue_step)):
+                with self.subTest(bucket=bucket):
+                    path = self.records.home / bucket / source["agent_id"] / (receipt["receipt_id"] + ".json")
+                    self.assertFalse(step(self.records, path))
+                    self.assertEqual(read_json(path)["state"], "not_sent")
+                    self.assertEqual(read_json(path)["error_code"], "handoff_sender_invalid")
+            launch.assert_not_called()
 
     def test_writer_conflict_and_wrong_thread_are_reported_without_a_turn(self):
         self.provider("resume-busy")

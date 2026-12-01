@@ -87,26 +87,96 @@ def _scope(workspace):
     return str(path)
 
 
+def _native_sender(records, binding):
+    """A retained worker remains a worker after its originating runner exits."""
+    from .providers import canonical
+    if not isinstance(binding, dict) or not all(isinstance(binding.get(k), str) and binding[k] for k in ("host", "session_id")):
+        raise SwarmError("handoff_sender_invalid", "Cannot verify the calling host binding")
+    provider, native = canonical(binding["host"]), binding["session_id"]
+    claims = set()
+    current = set()
+    try:
+        for directory, task in records.calls():
+            if task.get("provider") != provider:
+                continue
+            handle = read_json(directory / "handle.json") or {}
+            result = read_json(directory / "result.json") or {}
+            ids = {r.get("native_session_id") for r in (task, handle, result)} - {None, ""}
+            if native not in ids:
+                continue
+            agent_id = task.get("agent_id") or directory.name
+            claims.add(agent_id)
+            agent = read_json(messages.agent_path(records, agent_id) / "agent.json") or {}
+            if (len(ids) == 1 and agent.get("agent_id") == agent_id and agent.get("call_id") == directory.name
+                    and agent.get("owner_id") == task.get("controller_id")):
+                current.add(agent_id)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise SwarmError("handoff_sender_invalid", "Cannot verify the calling native conversation") from error
+    if not claims:
+        return None
+    if len(claims) != 1 or current != claims:
+        raise SwarmError("handoff_sender_invalid", "The retained caller binding is missing, ambiguous or has changed")
+    return current.pop()
+
+
+def _sender(records, sender, workspace, *, origin=None):
+    """Check a stored identity and its current scope before dispatch, including queued work."""
+    agent = read_json(messages.agent_path(records, sender) / "agent.json")
+    if (not isinstance(agent, dict) or agent.get("agent_id") != sender or agent.get("desk_controller")
+            or (origin is not None and not agent.get("call_id"))):
+        raise SwarmError("handoff_sender_invalid", "Cannot verify the current handoff sender")
+    binding = agent.get("parent") or {}
+    if agent.get("call_id"):
+        _, task = records.require(agent["call_id"])
+        if (not task.get("workspace") or (task.get("agent_id") or task["call_id"]) != sender
+                or task.get("controller_id") != agent.get("owner_id")
+                or (origin is not None and any(origin.get(k) != task.get(k)
+                                               for k in ("workspace", "provider", "controller_id")))):
+            raise SwarmError("handoff_sender_invalid", "The retained caller and its call disagree about ownership")
+        binding = {"host": task["provider"], "workspace": task["workspace"]}
+    elif binding:
+        if agent.get("owner_id") or messages.parent_id(binding) != sender or _native_sender(records, binding) is not None:
+            raise SwarmError("handoff_sender_invalid", "This host is now a managed conversation")
+    elif agent.get("source") == "project_mcp":
+        if agent.get("owner_id") or agent.get("workspace") != workspace:
+            raise SwarmError("handoff_sender_invalid", "The project service identity no longer matches")
+    else:
+        raise SwarmError("handoff_sender_invalid", "The sender has no verified host or call binding")
+    if binding.get("workspace") and str(Path(binding["workspace"]).resolve()) != workspace:
+        raise SwarmError("handoff_workspace_mismatch", "The sender belongs to another project")
+    return agent
+
+
 def _source(records, workspace, *, create=True):
     """Use the actual caller, or the project handoff service when the client exposes no session ID."""
+    if call_id := os.environ.get("AUTOSWARM_CALL_ID"):
+        _, task = records.require(call_id)
+        agent = _sender(records, task.get("agent_id") or call_id, workspace, origin=task)
+        return agent, task["provider"]
     binding = hosts.detect_parent()
+    if os.environ.get("AUTOSWARM_PARENT") and not binding:
+        raise SwarmError("handoff_sender_invalid", "Cannot verify the calling host binding")
     if not binding and os.environ.get("CLAUDE_SESSION_ID"):
         binding = {"host": "claude-code", "session_id": os.environ["CLAUDE_SESSION_ID"]}
-    if binding or os.environ.get("AUTOSWARM_CALL_ID"):
-        if not create and not os.environ.get("AUTOSWARM_CALL_ID"):
-            agent_id = messages.running_agent(records, binding) or messages.parent_id(binding)
-            agent = read_json(messages.agent_path(records, agent_id) / "agent.json", {"agent_id": agent_id, "parent": binding})
-        else:
-            agent = messages.agent(records, messages.identity(records, parent=binding))
-        if agent.get("desk_controller"):
-            raise SwarmError("handoff_sender_invalid", "This action requires an agent or project handoff identity")
-        original = agent.get("parent") or {}
-        if agent.get("call_id"):
-            _, task = records.require(agent["call_id"])
-            original = {"workspace": task["workspace"], "host": task["provider"]}
-        if original.get("workspace") and str(Path(original["workspace"]).resolve()) != workspace:
-            raise SwarmError("handoff_workspace_mismatch", "The sender belongs to another workspace")
-        return agent, original.get("host") or "AutoSwarm agent"
+    if binding:
+        managed = _native_sender(records, binding)
+        if managed:
+            return _sender(records, managed, workspace), binding["host"]
+        if binding.get("workspace") and str(Path(binding["workspace"]).resolve()) != workspace:
+            raise SwarmError("handoff_workspace_mismatch", "The sender belongs to another project")
+        agent_id = messages.parent_id(binding)
+        path = messages.agent_path(records, agent_id) / "agent.json"
+        agent = read_json(path)
+        if agent is None:
+            agent = {"agent_id": agent_id, "parent": binding, "owner_id": None, "call_id": None}
+            if create:
+                write_json(path, agent)
+        elif (agent.get("agent_id") != agent_id or agent.get("call_id") or agent.get("owner_id")
+              or agent.get("desk_controller") or messages.parent_id(agent.get("parent") or {}) != agent_id):
+            raise SwarmError("handoff_sender_invalid", "The calling host identity has changed")
+        elif (agent.get("parent") or {}).get("workspace") and str(Path(agent["parent"]["workspace"]).resolve()) != workspace:
+            raise SwarmError("handoff_workspace_mismatch", "The retained sender belongs to another project")
+        return agent, binding["host"]
     agent_id = "main_" + uuid.uuid5(uuid.NAMESPACE_URL, "autoswarm:project-mcp:" + workspace).hex
     path = messages.agent_path(records, agent_id) / "agent.json"
     agent = read_json(path)
@@ -115,7 +185,8 @@ def _source(records, workspace, *, create=True):
                  "source": "project_mcp", "workspace": workspace}
         if create:
             write_json(path, agent)
-    if agent.get("source") != "project_mcp" or agent.get("workspace") != workspace:
+    if (agent.get("source") != "project_mcp" or agent.get("workspace") != workspace or agent.get("agent_id") != agent_id
+            or agent.get("call_id") or agent.get("owner_id") or agent.get("desk_controller")):
         raise SwarmError("handoff_sender_invalid", "The project handoff identity could not be verified")
     return agent, "project handoff service"
 
@@ -185,16 +256,10 @@ def _selected(records, entry):
     if selected["id"] != thread_id or selected["workspace"] != workspace:
         raise SwarmError("codex_binding_mismatch", "The selected Codex conversation changed")
     sender = entry["sender"]
-    source = messages.agent(records, sender)
+    source = _sender(records, sender, workspace)
     target = recipient(records, sender, workspace, thread_id)
-    if source.get("call_id"):
-        _, task = records.require(source["call_id"])
-        if str(Path(task["workspace"]).resolve()) != workspace or not target or target.get("owner_id") != sender:
-            raise SwarmError("peer_not_allowed", "The managed sender cannot address this thread")
-    elif source.get("source") == "project_mcp" and source.get("workspace") != workspace:
-        raise SwarmError("handoff_workspace_mismatch", "The sender belongs to another project")
-    elif (source.get("parent") or {}).get("workspace") and str(Path(source["parent"]["workspace"]).resolve()) != workspace:
-        raise SwarmError("handoff_workspace_mismatch", "The sender belongs to another project")
+    if source.get("call_id") and (not target or target.get("owner_id") != sender):
+        raise SwarmError("peer_not_allowed", "The managed sender cannot address this thread")
     return target
 
 

@@ -99,6 +99,21 @@ class ManagedHandoffTests(unittest.TestCase):
             with self.assertRaises(SwarmError):
                 handoff.find(self.records, self.workspace, "other", page["next_cursor"], provider="dsh")
 
+    def test_resumed_peer_can_discover_only_its_existing_contacts(self):
+        peer = self.write_target("dsh", "permitted", "Review", self.owner)
+        self.write_target("dsh", "other", "Review", self.owner)
+        index = messages.agent_path(self.records, self.sender) / "agent.json"
+        write_json(index, {**read_json(index), "peers": [peer]})
+        binding = {"host": "opencode", "session_id": "sender-session", "workspace": str(self.workspace)}
+        with patch.dict(os.environ, {"AUTOSWARM_CALL_ID": "", "AUTOSWARM_PARENT": json.dumps(binding)}):
+            self.assertEqual([row["id"] for row in self.find("dsh", "Review")["threads"]], ["permitted"])
+            with self.assertRaises(SwarmError):
+                self.send("dsh", "other")
+            self.write_target("opencode", "sender-session", "Conflicting claim", self.owner)
+            with self.assertRaises(SwarmError) as conflict:
+                self.find("dsh", "Review")
+            self.assertEqual(conflict.exception.code, "handoff_sender_invalid")
+
     def test_native_listing_cannot_bypass_managed_ownership_or_disclose_the_original_input(self):
         with patch.dict(os.environ):
             del os.environ["AUTOSWARM_CALL_ID"]
