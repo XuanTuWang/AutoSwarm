@@ -15,6 +15,9 @@ from autoswarm.records import Records, SwarmError, write_json
 
 class ClaudeHandoffTests(unittest.TestCase):
     def setUp(self):
+        consent = patch("autoswarm.project_consent.confirm")
+        self.consent = consent.start()
+        self.addCleanup(consent.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name).resolve()
@@ -124,7 +127,7 @@ class ClaudeHandoffTests(unittest.TestCase):
                                  "delivery": {"state": "pending", "debug": "private"}}
             result = self.send(thread_id="b")
             self.assertEqual(result, {"receipt_id": "handoff-one", "delivery": {"state": "pending"}})
-            send.assert_called_once_with(self.records, str(self.one), "b", "please continue", request_id="unique-request")
+            send.assert_called_once_with(self.records, str(self.one), "b", "please continue", user_approved=True, request_id="unique-request")
 
     def test_single_result_receipt_is_scoped_to_its_connection_and_request_id_is_reused(self):
         with patch.object(mcp.codex_threads, "find", return_value=self.page("a")), \
@@ -158,7 +161,7 @@ class ClaudeHandoffTests(unittest.TestCase):
             args = {"project": project, "prompt": "continue", "request_id": "same-key", "thread_id": "native-id"}
             self.call("continue_thread", {**args, "provider": "claude-code"}, error=True)
             self.call("continue_thread", {**args, "provider": "dsh"})
-            send.assert_called_once_with(self.records, project, "native-id", "continue", request_id="same-key", provider="dsh")
+            send.assert_called_once_with(self.records, project, "native-id", "continue", user_approved=True, request_id="same-key", provider="dsh")
             self.assertTrue(self.call("handoff_status", {"receipt_id": "managed"})["delivery"]["continued"])
             status.assert_called_once_with(self.records, "managed", workspace=project, provider="dsh")
 

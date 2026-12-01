@@ -15,6 +15,9 @@ from autoswarm.records import Records, SwarmError, write_json
 
 class HandoffCLITests(unittest.TestCase):
     def setUp(self):
+        consent = patch("autoswarm.project_consent.confirm")
+        self.consent = consent.start()
+        self.addCleanup(consent.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -61,7 +64,7 @@ class HandoffCLITests(unittest.TestCase):
         argv = ["send", "--cwd", str(self.root), "--provider", "codex", "--thread", "selected", "--input", "-", "--request-id", "stable-key"]
         with patch("sys.stdin", io.StringIO(payload)), patch("autoswarm.handoff.send", return_value=receipt) as send:
             self.assertEqual(self.run_cli(*argv), receipt)
-            send.assert_called_once_with(self.records, str(self.root), "selected", payload, request_id="stable-key")
+            send.assert_called_once_with(self.records, str(self.root), "selected", payload, user_approved=True, request_id="stable-key")
             with self.assertRaises(SwarmError) as err:
                 cli.dispatch(cli.parse_args(["--controller", "unrelated", "handoff", *argv]), self.records)
             self.assertEqual(err.exception.code, "handoff_sender_invalid")
@@ -85,7 +88,7 @@ class HandoffCLITests(unittest.TestCase):
                 find.assert_called_once_with(self.records, str(self.root), "", cursor=None, provider=provider)
                 with patch("sys.stdin", io.StringIO("resume this task")):
                     self.run_cli("send", *common, "--thread", "native-id", "--input", "-", "--request-id", "stable")
-                send.assert_called_once_with(self.records, str(self.root), "native-id", "resume this task", provider=provider, request_id="stable")
+                send.assert_called_once_with(self.records, str(self.root), "native-id", "resume this task", provider=provider, user_approved=True, request_id="stable")
                 self.run_cli("status", *common, "--receipt", "test")
                 status.assert_called_once_with(self.records, "test", workspace=str(self.root), provider=provider)
 
@@ -102,7 +105,9 @@ class HandoffCLITests(unittest.TestCase):
                    PYTHONPATH=str(Path(cli.__file__).resolve().parents[1]))
         for _, _, provider, session in entries[1:]:
             with self.subTest(provider=provider):
-                output = subprocess.run([sys.executable, "-m", "autoswarm", "handoff", "find", "--provider", provider,
+                driver = ("from unittest.mock import patch; from autoswarm.cli import main; "
+                          "consent = patch('autoswarm.project_consent.confirm'); consent.start(); main()")
+                output = subprocess.run([sys.executable, "-c", driver, "handoff", "find", "--provider", provider,
                                          "--title", "project"], env=env, cwd=self.root, capture_output=True, text=True, timeout=10, check=True)
                 rows = json.loads(output.stdout)["data"]["threads"]
                 self.assertEqual([r["id"] for r in rows], [session])

@@ -319,7 +319,16 @@ else:
                 pass  # Never answers: the call stays in its startup until it is stopped.
             elif method in {"thread/start", "thread/resume"}:
                 session = value["params"].get("threadId", session)
-                emit({"id": value["id"], "result": {"thread": {"id": session}}})
+                thread = {"id": session}
+                if "projectId" in value["params"]:
+                    thread["cwd"] = value["params"]["cwd"]
+                    thread["projectId"] = ("another-project" if "wrong-project" in args else value["params"]["projectId"])
+                emit({"id": value["id"], "result": {"thread": thread}})
+            elif method == "thread/name/set":
+                if "reject-title" in args:
+                    emit({"id": value["id"], "error": {"code": -32602, "message": "private native diagnostic"}})
+                else:
+                    emit({"id": value["id"], "result": {}})
             elif method == "turn/start":
                 emit({"id": value["id"], "result": {"turn": {"id": "native-turn"}}})
                 # A native skill input item reads as the "$name " a user would type.

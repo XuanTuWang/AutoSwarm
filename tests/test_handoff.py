@@ -85,6 +85,43 @@ class ProjectHandoffTests(unittest.TestCase):
             self.status(receipts[0], wrong_project)
         self.assertEqual(foreign.exception.code, "handoff_not_found")
 
+    def test_queue_rechecks_approved_native_project_before_delivery(self):
+        with patch("autoswarm.codex_projects.require_project") as project, \
+                patch.object(handoff, "_dispatch", side_effect=SwarmError("session_busy", "busy")) as dispatch:
+            sent = handoff.send(self.records, self.workspace, THREAD, "Fix the output", request_id="key",
+                                project_id="native-project", user_approved=True)
+            self.assertEqual(sent["state"], "queued")
+            self.require.assert_called_once_with(self.records, str(self.workspace), THREAD, project_id="native-project")
+            path = next((self.records.home / "handoffs").glob("*/" + sent["receipt_id"] + ".json"))
+            self.assertIs(read_json(path)["user_approved"], True)
+            with self.assertRaises(SwarmError) as conflict:
+                handoff.send(self.records, self.workspace, THREAD, "Fix the output", request_id="key",
+                             project_id="different-project", user_approved=True)
+            self.assertEqual(conflict.exception.code, "handoff_request_conflict")
+            project.side_effect = SwarmError("project_unavailable", "project changed")
+            self.assertFalse(handoff_queue._step(self.records, path))
+            self.assertEqual(project.call_count, 2)
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertEqual(read_json(path)["state"], "not_sent")
+            self.assertNotIn("prompt", read_json(path))
+
+    def test_only_reapproval_of_the_same_operation_can_authorize_legacy_recovery(self):
+        with patch.object(handoff, "_dispatch", side_effect=SwarmError("session_busy", "busy")):
+            sent = self.send("legacy", "key")
+        path = next((self.records.home / "handoffs").glob("*/" + sent["receipt_id"] + ".json"))
+        self.assertNotIn("user_approved", read_json(path))
+        self.background.reset_mock()
+        handoff.recover(self.records, self.workspace, approved_only=True)
+        self.background.assert_not_called()
+        with self.assertRaises(SwarmError):
+            handoff.send(self.records, self.workspace, THREAD, "different", request_id="key", user_approved=True)
+        self.assertNotIn("user_approved", read_json(path))
+        handoff.send(self.records, self.workspace, THREAD, "legacy", request_id="key", user_approved=True)
+        self.assertIs(read_json(path)["user_approved"], True)
+        self.background.reset_mock()
+        handoff.recover(self.records, self.workspace, approved_only=True)
+        self.background.assert_called_once_with(self.records, read_json(path)["sender"], sent["receipt_id"])
+
     def test_foreign_managed_target_and_unauthorized_worker_cannot_launch(self):
         self.bound(owner_id="main_" + "9" * 32)
         with self.assertRaises(SwarmError) as denied:

@@ -19,11 +19,11 @@ PAGE_SIZE = 50
 MAX_RESUME_REJECTIONS = 8
 
 
-def _context(records, workspace, provider):
+def _context(records, workspace, provider, *, create=True):
     if provider not in PROVIDERS:
         raise SwarmError("invalid_provider", "Select Claude Code or DSH")
     scope = handoff._scope(workspace)
-    source, _ = handoff._source(records, scope)
+    source, _ = handoff._source(records, scope, create=create)
     return scope, source
 
 
@@ -199,7 +199,7 @@ def _view(records, entry):
 
 
 def status(records, receipt_id, *, workspace, provider):
-    scope, source = _context(records, workspace, provider)
+    scope, source = _context(records, workspace, provider, create=False)
     if not isinstance(receipt_id, str) or not re.fullmatch(r"handoff_[0-9a-f]{32}", receipt_id):
         raise SwarmError("handoff_not_found", "Unknown handoff receipt")
     entry = read_json(records.home / "managed-handoffs" / source["agent_id"] / (receipt_id + ".json"))
@@ -316,7 +316,7 @@ def native_queue_step(records, path):
         return False
 
 
-def send(records, workspace, thread_id, prompt, *, request_id, provider):
+def send(records, workspace, thread_id, prompt, *, request_id, provider, user_approved=False):
     from .handoff_queue import start
     if not all(isinstance(v, str) and v.strip() for v in (thread_id, prompt, request_id)) or len(request_id) > 200:
         raise SwarmError("invalid_input", "Provide the selected thread ID, a follow-up and a stable request ID of at most 200 characters")
@@ -330,6 +330,9 @@ def send(records, workspace, thread_id, prompt, *, request_id, provider):
         if saved:
             if saved["fingerprint"] != fingerprint:
                 raise SwarmError("handoff_request_conflict", "This request ID already belongs to a different follow-up")
+            if user_approved is True and saved.get("user_approved") is not True:
+                saved["user_approved"] = True
+                write_json(path, saved)
             if saved.get("native_queue") and saved["state"] in {"queued", "pending"}:
                 start(records, sender, receipt_id, "managed-handoffs")
             return _view(records, saved)
@@ -338,6 +341,8 @@ def send(records, workspace, thread_id, prompt, *, request_id, provider):
             target = eligible.get(thread_id)
             entry = {"receipt_id": receipt_id, "fingerprint": fingerprint, "provider": provider,
                      "workspace": scope, "thread_id": thread_id, "state": "unknown", "enqueued_at": time.time_ns()}
+            if user_approved is True:
+                entry["user_approved"] = True
             adopted, waiting = _prior_native_receipts(path, entry)
             use_native = not target or (not source.get("call_id") and target["agent_id"] in adopted)
             if use_native:

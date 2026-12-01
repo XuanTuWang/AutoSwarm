@@ -41,4 +41,10 @@ After the user has requested a handoff and the target is clear, run `handoff sen
 
 To check a previously issued receipt use `handoff status --provider <provider> --cwd /path/to/project --receipt <id>`. Add `--wait` to wait for a pending delivery. A completed handoff and an uncertain one require different follow-up: inspect an uncertain receipt before trying to send the same work again.
 
-If the current client exposes the local AutoSwarm handoff MCP, use `list_projects`, `find_threads`, `continue_thread` and `handoff_status`. The MCP only accepts configured projects and thread IDs from a search on this connection. The original Codex-specific tools remain available.
+If the host exposes AutoSwarm's local MCP connector, use its tools directly. `list_projects` can search an approved parent for local folders or, with `provider: "codex"`, native Codex display names. Use the returned path and `project_id` together in `find_threads`, `create_thread` or `continue_thread`. For a name shared by multiple projects or threads, ask the user to choose the exact result. Claude Code and DSH use the project directory.
+
+When the user asks for a **fresh conversation in an existing project**, use `create_thread` or `handoff new-thread --provider <provider> --cwd <project> --title "<title>" --input <file> --request-id <key>`. Include `--project-id <id>` for a native Codex project. The approval covers starting the conversation and sending its first message. Read `new_thread_status` or `handoff new-thread-status --provider <provider> --cwd <project> --request-id <key>` to obtain its native ID and state. Keep the same key when retrying exactly the same action.
+
+When the user asks for a **new project**, use `create_project` or `handoff new-project --parent <absolute-directory> --name "<single folder name>" --request-id <key>`. Specify `--provider codex` (MCP: `provider: "codex"`) to create the folder and register the project in Codex. Omitting the provider creates a local folder. Starting a conversation there requires its own approval. For a partially registered Codex project, retry the original request with the original key.
+
+The native confirmation shows the destination and the complete message before sending. Let the user click it themselves. A denied or unavailable confirmation ends the action. Do not switch interfaces to retry a declined operation.

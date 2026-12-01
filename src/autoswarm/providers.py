@@ -114,6 +114,11 @@ def command_for(name: str, config: dict) -> list[str]:
         raise SwarmError("invalid_config", "Provider command must be an argv array")
     found = shutil.which(configured[0])
     prefix = [found] if found else None if explicit else installed(configured[0])
+    if not explicit and sys.platform == "darwin" and name in {"codex", "claude-code"}:
+        from .macos_runtimes import desktop_runtime, prefer_working_command
+        desktop = desktop_runtime(configured[0], Path.home())
+        if desktop:
+            prefix = prefer_working_command(configured[0], prefix, desktop)
     if not prefix:
         hint = (" JiuwenSwarm's desktop app does not include this command line; `uv tool install workswarm` adds it and uses the same"
                 " ~/.jiuwenswarm settings and models." if name == "jiuwen" else "")

@@ -303,6 +303,8 @@ class Native:
             def initialized(_):
                 self.send({"method": "initialized", "params": {}})
                 options = {"cwd": self.task["workspace"], **{key: value for key, value in self.task.get("native_options", {}).items() if key != "effort"}}
+                if self.task.get("project_id"):
+                    options["projectId"] = self.task["project_id"]
                 if self.task.get("native_session_id"):
                     options["threadId"] = self.task["native_session_id"]
                 self.request("thread/resume" if self.task.get("native_session_id") else "thread/start", options, started)
@@ -311,11 +313,26 @@ class Native:
                 session = value["thread"]["id"]
                 if self.task.get("native_session_id") and self.task["native_session_id"] != session:
                     raise SwarmError("native_session_mismatch", "Codex resumed a different thread; the prompt was not sent")
+                expected_project = self.task.get("project_id")
+                if expected_project and (value["thread"].get("projectId") != expected_project
+                                         or value["thread"].get("cwd") != self.task["workspace"]):
+                    raise SwarmError("native_project_mismatch", "Codex returned another project; the first message was not sent")
                 self.session(session)
-                text = self.initial_prompt()
-                self.continue_turn(text, codex_mail=self.initial_messages, mechanism="native_resume")
+                def send_first(_=None):
+                    self.continue_turn(self.initial_prompt(), codex_mail=self.initial_messages, mechanism="native_resume")
 
-            self.request("initialize", {"clientInfo": {"name": "autoswarm-child", "version": __version__}}, initialized)
+                if self.task.get("codex_thread_title"):
+                    def name_rejected(_):
+                        raise SwarmError("native_title_failed", "Codex could not set the requested title; the first message was not sent")
+                    self.request("thread/name/set", {"threadId": session, "name": self.task["codex_thread_title"]},
+                                 send_first, name_rejected)
+                else:
+                    send_first()
+
+            initialization = {"clientInfo": {"name": "autoswarm-child", "version": __version__}}
+            if self.task.get("project_id"):
+                initialization["capabilities"] = {"experimentalApi": True}
+            self.request("initialize", initialization, initialized)
         elif self.task["provider"] == "claude-code":
             self.send({"type": "control_request", "request_id": "autoswarm_initialize", "request": {"subtype": "initialize"}})
         else:

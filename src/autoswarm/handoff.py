@@ -252,7 +252,13 @@ def status(records, receipt_id, *, workspace):
 def _selected(records, entry):
     from .desk.codex_threads import require_thread
     workspace, thread_id = entry["workspace"], entry["thread_id"]
-    selected = require_thread(records, entry["selected_path"], thread_id)
+    project_id = entry.get("project_id")
+    if project_id:
+        from .codex_projects import require_project
+        require_project(records, workspace, project_id)
+        selected = require_thread(records, entry["selected_path"], thread_id, project_id=project_id)
+    else:
+        selected = require_thread(records, entry["selected_path"], thread_id)
     if selected["id"] != thread_id or selected["workspace"] != workspace:
         raise SwarmError("codex_binding_mismatch", "The selected Codex conversation changed")
     sender = entry["sender"]
@@ -334,7 +340,7 @@ def _attempt(records, path, entry, target):
     return saved
 
 
-def send(records, workspace, thread_id, prompt, *, request_id):
+def send(records, workspace, thread_id, prompt, *, request_id, user_approved=False, project_id=None):
     """Send one requested follow-up. The request key identifies the same durable attempt across retries."""
     from .handoff_queue import start
     if not isinstance(prompt, str) or not prompt.strip() or not isinstance(thread_id, str) or not thread_id.strip():
@@ -346,17 +352,27 @@ def send(records, workspace, thread_id, prompt, *, request_id):
     sender = source["agent_id"]
     receipt_id = "handoff_" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([scope, sender, request_id])).hex
     path = records.home / "handoffs" / sender / (receipt_id + ".json")
-    fingerprint = hashlib.sha256(json.dumps([thread_id, prompt]).encode()).hexdigest()
+    if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
+        raise SwarmError("invalid_input", "Select a valid native Codex project ID")
+    operation = [thread_id, prompt, project_id] if project_id is not None else [thread_id, prompt]
+    fingerprint = hashlib.sha256(json.dumps(operation).encode()).hexdigest()
     with platform.bookkeeping_lease(path.with_suffix(".lock")):
         entry = read_json(path)
         if entry:
             if entry["fingerprint"] != fingerprint:
                 raise SwarmError("handoff_request_conflict", "This request ID already belongs to a different follow-up")
+            if user_approved is True and entry.get("user_approved") is not True:
+                entry["user_approved"] = True
+                write_json(path, entry)
         else:
             entry = {"receipt_id": receipt_id, "fingerprint": fingerprint, "workspace": scope,
                      "selected_path": str(Path(workspace).expanduser().absolute()), "sender": sender, "sender_label": label,
                      "thread_id": thread_id, "prompt": prompt, "enqueued_at": time.time_ns(),
                      "expires_at": int(time.time()) + QUEUE_LIFETIME}
+            if user_approved is True:
+                entry["user_approved"] = True
+            if project_id is not None:
+                entry["project_id"] = project_id
             with thread_lease(records, thread_id):
                 target = _selected(records, entry)
                 entry = _attempt(records, path, entry, target)
@@ -365,19 +381,24 @@ def send(records, workspace, thread_id, prompt, *, request_id):
     return _view(records, entry)
 
 
-def recover(records, workspace):
-    """Re-arm interrupted delivery workers for this configured project and sender."""
+def recover(records, workspace, *, approved_only=False):
+    """Re-arm this sender's workers. A consent-bound client skips legacy, unapproved requests."""
     from .handoff_queue import start
     scope = _scope(workspace)
-    if not any((records.home / bucket).is_dir() for bucket in ("handoffs", "managed-handoffs")):
+    buckets = ("handoffs", "managed-handoffs")
+    if not any((records.home / bucket).is_dir() for bucket in buckets):
         return
-    sender, _ = _source(records, scope, create=False)
-    for path in (records.home / "handoffs" / sender["agent_id"]).glob("handoff_*.json"):
-        entry = read_json(path)
-        if entry and entry["workspace"] == scope and entry["state"] in {"pending", "queued"}:
-            start(records, sender["agent_id"], entry["receipt_id"])
-    for path in (records.home / "managed-handoffs" / sender["agent_id"]).glob("handoff_*.json"):
-        entry = read_json(path)
-        if (entry and entry.get("native_queue") and entry["workspace"] == scope
-                and entry["state"] in {"pending", "queued"}):
-            start(records, sender["agent_id"], entry["receipt_id"], "managed-handoffs")
+    source, _ = _source(records, scope, create=False)
+    sender = source["agent_id"]
+    for bucket in buckets:
+        for path in (records.home / bucket / sender).glob("handoff_*.json"):
+            entry = read_json(path)
+            if (not isinstance(entry, dict) or entry.get("workspace") != scope
+                    or entry.get("state") not in {"pending", "queued"} or entry.get("receipt_id") != path.stem):
+                continue
+            if approved_only and (entry.get("user_approved") is not True or entry.get("sender") != sender):
+                continue
+            if bucket == "handoffs":
+                start(records, sender, entry["receipt_id"])
+            elif entry.get("native_queue"):
+                start(records, sender, entry["receipt_id"], bucket)

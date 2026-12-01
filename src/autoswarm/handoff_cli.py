@@ -6,6 +6,7 @@ import os
 import time
 from pathlib import Path
 
+from . import project_actions, project_catalog, project_consent
 from .records import SwarmError
 
 
@@ -25,7 +26,25 @@ def register(commands):
     status = operations.add_parser("status", help="Check the retained handoff receipt")
     status.add_argument("--receipt", required=True)
     status.add_argument("--wait", action="store_true", help="Wait for the pending handoff's outcome")
-    for item in (find, send, status):
+    projects = operations.add_parser("projects", help="Find direct project folders in one selected parent")
+    projects.add_argument("--root", required=True, help="Absolute parent directory to browse")
+    projects.add_argument("--name", default="", help="Literal substring of the project folder name")
+    projects.add_argument("--provider", choices=("codex",), help="Search the native Codex project registry by display name")
+    create = operations.add_parser("new-project", help="Create one local project directory after user approval")
+    create.add_argument("--parent", required=True, help="Existing absolute parent directory")
+    create.add_argument("--name", required=True, help="New directory name")
+    create.add_argument("--request-id", required=True)
+    create.add_argument("--provider", choices=("codex",), help="Also register this directory as a native Codex project")
+    fresh = operations.add_parser("new-thread", help="Start a conversation with a first message after user approval")
+    fresh.add_argument("--request-id", required=True)
+    fresh.add_argument("--input", required=True, help="UTF-8 prompt file, or '-' for stdin")
+    fresh.add_argument("--title", help="Optional AutoSwarm conversation label")
+    fresh.set_defaults(prompt=None)
+    progress = operations.add_parser("new-thread-status", help="Read the original conversation creation receipt")
+    progress.add_argument("--request-id", required=True)
+    for item in (find, send, fresh):
+        item.add_argument("--project-id", help="Exact native Codex project ID from the project listing")
+    for item in (find, send, status, fresh, progress):
         item.add_argument("--provider", required=True, choices=("codex", "claude-code", "dsh"))
         item.add_argument("--cwd", help="Exact project directory; defaults to the caller's project")
 
@@ -52,17 +71,47 @@ def _workspace(records, selection):
     return str(project)
 
 
+def _confirm_target(action, workspace, **details):
+    path = Path(workspace)
+    identity = path.stat()
+    project_consent.confirm(action, project=workspace, **details)
+    if not path.is_dir() or path.resolve() != path or not os.path.samestat(identity, path.stat()):
+        raise SwarmError("project_changed", "The selected project changed during approval")
+
+
 def dispatch(args, records):
     if args.controller:
         raise SwarmError("handoff_sender_invalid", "Use the current host's identity for handoff commands")
+    if args.handoff_command == "projects":
+        root = Path(args.root).expanduser()
+        if not root.is_absolute():
+            raise SwarmError("invalid_input", "Supply an absolute project root")
+        matches = project_catalog.browse(records, [], [root], args.name, provider=args.provider)
+        if args.provider:
+            from . import codex_projects
+            return {"projects": codex_projects.list_projects(records, matches, args.name)}
+        return {"projects": project_catalog.rows(matches)}
+    if args.handoff_command == "new-project":
+        return project_actions.create_project(records, args.parent, args.name, request_id=args.request_id, provider=args.provider)
     workspace = _workspace(records, args.cwd)
+    project_id = getattr(args, "project_id", None)
+    if project_id and args.provider != "codex":
+        raise SwarmError("invalid_provider", "Only Codex supports a native project ID")
+    selection = {"project_id": project_id} if project_id else {}
+    if args.handoff_command == "new-thread-status":
+        return project_actions.thread_status(records, workspace, args.provider, args.request_id)
+    if args.handoff_command == "new-thread":
+        from .cli import prompt_from
+        return project_actions.create_thread(records, workspace, args.provider, prompt_from(args),
+                                             request_id=args.request_id, title=args.title, **selection)
     if args.handoff_command == "find":
         if args.title is not None and not args.title.strip():
             raise SwarmError("invalid_input", "Enter some text from the conversation title")
         title = args.title or ""
+        _confirm_target("find", workspace, provider=args.provider, title=args.title, **selection)
         if args.provider == "codex":
             from .desk import codex_threads
-            page = codex_threads.find_for_caller(records, workspace, title, args.cursor)
+            page = codex_threads.find_for_caller(records, workspace, title, args.cursor, **selection)
         else:
             from . import managed_handoff
             page = managed_handoff.find(records, workspace, title, cursor=args.cursor, provider=args.provider)
@@ -75,7 +124,9 @@ def dispatch(args, records):
         provider = {"provider": args.provider}
     if args.handoff_command == "send":
         from .cli import prompt_from
-        return backend.send(records, workspace, args.thread, prompt_from(args), request_id=args.request_id, **provider)
+        prompt = prompt_from(args)
+        _confirm_target("continue_thread", workspace, provider=args.provider, thread_id=args.thread, prompt=prompt, **selection)
+        return backend.send(records, workspace, args.thread, prompt, request_id=args.request_id, user_approved=True, **provider, **selection)
     while True:
         receipt = backend.status(records, args.receipt, workspace=workspace, **provider)
         if not args.wait or receipt["delivery"]["state"] not in {"queued", "pending"}:

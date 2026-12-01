@@ -1,4 +1,4 @@
-# Continue an existing project conversation
+# Find, create and continue project conversations
 
 **Experimental development build.** In Claude, ask “Find ‘Homepage design’ in the Website project's Codex conversations.” If two conversations share that title, choose one by its ID and update time. Then ask “Send the revised navigation brief to that conversation.” The original agent receives a collaboration request in its existing conversation. Its answer stays there. You can also start from an agent with the AutoSwarm Skill. These workflows run with AutoSwarm Desk closed. Desk has its own sidebar for browsing Codex history.
 
@@ -38,13 +38,26 @@ Each `--project` grants this connection access to one existing absolute project 
 
 **Cowork** can use the Desktop connector in sessions running locally on this computer. A cloud session cannot start this computer’s stdio server. The **local Code tab** in Claude Desktop also loads the Desktop MCP configuration. [Cowork and local MCP](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Desktop Code configuration](https://code.claude.com/docs/en/desktop#mcp-servers-from-the-claude-desktop-chat-app)
 
+## Project selection and one-time approval
+
+An operator can add `--project-root /absolute/path/to/Projects` to the connector arguments. Each configured root permits browsing its direct, visible child directories and creating one named project there after approval. Use `--project` for an individual existing directory. A managed worker retains its recorded project and messaging grants.
+
+For example, ask “Find my Website project in Codex and continue its Navigation conversation.” Select Codex in `list_projects`, carry the returned path and native project ID into the search, then select the exact thread. If the user asks for a new Navigation conversation instead, `create_thread` takes its title and first message. The same connector can create a new local folder or register a new project in the native Codex registry. Codex registry operations require a runtime that supports its experimental project API. Multiple native projects can refer to the same directory. Pass `project_id` to select one of them explicitly.
+
+Each browse, search, creation or follow-up requests approval on the user's desktop. The dialog includes the operation, target and full outbound message when applicable. The first turn requires separate approval from creating the project. Identical creation retries return the original receipt. If native registration fails after creating the folder, retry the same creation key. A headless host without a supported confirmation UI cannot authorize a new action. Creating a local directory requires directory-relative creation on the host OS, currently supported on macOS and Linux. On Windows, select an existing project directory.
+
+On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop app and the local Claude Code runtime managed by Claude Desktop. Explicit provider configuration takes priority. Claude Desktop Chat can act as the sending client through this connector. The Claude target is **Claude Code** with local project sessions. Ordinary Claude Chat conversations and cloud Projects use a separate product history.
+
 ## MCP tools
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `list_projects` | `{}` | List the project directories this connection can access. |
-| `find_threads` | `provider, project, title?, cursor?` | Search eligible conversations in the selected provider. Omit the title to include untitled sessions. |
-| `continue_thread` | `provider, project, thread_id, prompt, request_id` | Continue the exact native ID returned by this connection’s search for that project and provider. |
+| `list_projects` | `provider?, root?, name?` | List folders or, with Codex, matching native display names, IDs and allowed roots. |
+| `create_project` | `parent, name, request_id, provider?` | Create one directory under a configured root. Use `codex` to also register it in Codex. |
+| `create_thread` | `provider, project, project_id?, prompt, title?, request_id` | Start a new conversation and send its first message. |
+| `new_thread_status` | `provider, project, request_id` | Read the original creation receipt and native thread ID. |
+| `find_threads` | `provider, project, project_id?, title?, cursor?` | Search eligible conversations in the selected provider. Omit the title to include untitled sessions. |
+| `continue_thread` | `provider, project, project_id?, thread_id, prompt, request_id` | Continue the exact native ID returned by this connection’s search for that project and provider. |
 | `handoff_status` | `receipt_id, project?, provider?` | On the original connection, pass the receipt ID alone. After reconnecting, also supply the original project and target provider. The issuing identity and project permissions are checked again. |
 | `find_codex_threads` | `project, title, cursor?` | Search Codex by title using the original Codex-specific interface. |
 | `continue_codex_thread` | `project, thread_id?, prompt, request_id` | Continue a Codex search result. The ID may be omitted only after a complete, nonempty title search with exactly one match. |

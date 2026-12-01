@@ -54,7 +54,7 @@ def _metadata(item, workspace, title_term, thread_id):
             "updated_at": timestamp if type(timestamp) is int else None}
 
 
-def _page(records, selected, title, cursor, thread_id=None):
+def _page(records, selected, title, cursor, thread_id=None, project_id=None):
     workspace, cwd_filter = _workspaces(selected)
     command = invocation({"provider": "codex"}, records.config())
     # An empty provider list also includes this account's threads from a previous model provider.
@@ -63,7 +63,11 @@ def _page(records, selected, title, cursor, thread_id=None):
     # Native searchTerm can discard case variants before our literal casefold match.
     try:
         with _Lines(command) as lines:
-            init = _rpc(lines, 1, "initialize", {"clientInfo": {"name": "autoswarm", "version": __version__}})
+            client = {"clientInfo": {"name": "autoswarm", "version": __version__}}
+            if project_id:
+                client["capabilities"] = {"experimentalApi": True}
+                params["projectId"] = project_id
+            init = _rpc(lines, 1, "initialize", client)
             lines.send({"method": "initialized", "params": {}})
             release = _release(init)
             if thread_id and release >= (0, 171, 0):
@@ -81,7 +85,9 @@ def _page(records, selected, title, cursor, thread_id=None):
                 cursor = result.get("nextCursor")
                 if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen):
                     raise SwarmError("invalid_thread_list", "Codex returned an invalid pagination cursor")
-                rows = [row for item in result["data"] if (row := _metadata(item, workspace, title_term, thread_id))]
+                rows = [row for item in result["data"]
+                        if (not project_id or (isinstance(item, dict) and item.get("projectId") == project_id))
+                        and (row := _metadata(item, workspace, title_term, thread_id))]
                 if rows or cursor is None:
                     return {"threads": rows, "next_cursor": cursor}
                 request_id += 1
@@ -99,21 +105,26 @@ def find(records, workspace, title="", cursor=None):
     return _page(records, workspace, title, cursor)
 
 
-def require_thread(records, workspace, thread_id):
+def require_thread(records, workspace, thread_id, *, project_id=None):
     """Verify an exact ID through the same visible list before using it."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise SwarmError("invalid_input", "Provide the exact Codex thread ID")
-    page = _page(records, workspace, "", None, thread_id)
+    page = _page(records, workspace, "", None, thread_id, project_id=project_id)
     if page["threads"]:
         return page["threads"][0]
     raise SwarmError("codex_thread_not_found", "This Codex thread is not visible in the selected workspace")
 
 
-def find_for_caller(records, workspace, title, cursor=None):
+def find_for_caller(records, workspace, title, cursor=None, *, project_id=None):
     """Show a managed caller only native threads it can already address."""
     from autoswarm import handoff, managed_handoff
     source, _ = handoff._source(records, workspace, create=False)
-    page = find(records, workspace, title, cursor)
+    if project_id:
+        from autoswarm import codex_projects
+        codex_projects.require_project(records, workspace, project_id)
+        page = _page(records, workspace, title, cursor, project_id=project_id)
+    else:
+        page = find(records, workspace, title, cursor)
     if source.get("call_id"):
         _, visible = managed_handoff._bindings(records, workspace, "codex", source)
         page = {**page, "threads": [row for row in page["threads"] if row["id"] in visible]}

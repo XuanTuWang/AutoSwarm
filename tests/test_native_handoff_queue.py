@@ -194,6 +194,38 @@ class NativeHandoffQueueTests(unittest.TestCase):
             self.assertEqual(read_json(path)["error_code"], "native_resume_retry_limit")
             self.assertNotIn("prompt", read_json(path))
 
+    def test_connector_initialization_and_status_do_not_deliver_unapproved_legacy_work(self):
+        from autoswarm import claude_handoff
+
+        def connect():
+            client = claude_handoff.Connection(self.records, [self.root])
+            client.reply({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-11-25"}})
+            client.reply({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            return client
+
+        held = self.root / "held"
+        held.touch()
+        with patch("autoswarm.handoff_queue.start"):
+            sent = managed_handoff.send(self.records, self.root, self.target, "follow-up",
+                                        provider="claude-code", request_id="legacy")
+        held.unlink()
+        path = self.receipt_path(sent)
+        with patch("autoswarm.handoff_queue.start") as start:
+            client = connect()
+            result = client.reply({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                   "params": {"name": "handoff_status", "arguments": {
+                                       "project": str(self.root), "provider": "claude-code", "receipt_id": sent["receipt_id"]}}})
+            self.assertEqual(result["result"]["structuredContent"]["delivery"]["state"], "queued")
+            start.assert_not_called()
+            self.assertNotIn("user_approved", read_json(path))
+            managed_handoff.send(self.records, self.root, self.target, "follow-up",
+                                 provider="claude-code", request_id="legacy", user_approved=True)
+        self.assertIs(read_json(path)["user_approved"], True)
+        connect()
+        self.wait(lambda: read_json(path)["state"] == "completed")
+        self.assertEqual((self.root / "wire").read_text().splitlines().count("prompt"), 1)
+
     def test_restart_only_rearms_native_receipts_for_its_sender_and_workspace(self):
         source, _ = handoff._source(self.records, str(self.root))
         foreign = "main_" + "0" * 32
