@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 # Commands whose message may follow its flags as one trailing argument (see cli.parse_args).
-PROMPT_COMMANDS = {"assistant", "start"}
+PROMPT_COMMANDS = {"assistant", "start", "continue-codex"}
 
 
 def register(commands) -> None:
@@ -14,6 +14,15 @@ def register(commands) -> None:
     desk_commands.add_parser("init", help="Initialize or restore the stable Desk controller")
     item = desk_commands.add_parser("status", help="Read the assistant binding without changing records")
     item.add_argument("--agent", help="The assistant conversation on this agent (default: the latest)")
+    item = desk_commands.add_parser("find-codex", help="Find existing Codex conversations in one working directory")
+    item.add_argument("--cwd", required=True, help="Exact working directory of the conversation")
+    item.add_argument("--title", required=True, help="Text to match in the conversation title")
+    item.add_argument("--cursor", help="Continue from the previous page's next_cursor")
+    item = desk_commands.add_parser("continue-codex", help="Send to a selected existing Codex thread")
+    item.add_argument("--cwd", required=True, help="Working directory used in the search")
+    item.add_argument("--thread", required=True, help="Native thread ID from find-codex")
+    item.add_argument("prompt", nargs="?")
+    item.add_argument("--input", help="UTF-8 user message file; '-' reads stdin")
     item = desk_commands.add_parser("transcript", help="Read one of this Desk's assistant conversations: its latest exchanges")
     item.add_argument("target", help="agent_id of the assistant conversation")
     item.add_argument("--limit", type=int, default=20, help="How many latest exchanges (default 20, at most 200)")
@@ -57,6 +66,12 @@ def dispatch(args, records, prompt_from):
         return control.initialize(records, args.controller)
     if args.desk_command == "status":
         return control.status(records, args.controller, args.agent)
+    if args.desk_command == "find-codex":
+        from . import codex_threads
+        control._human(records, args.controller)
+        return codex_threads.find(records, args.cwd, args.title, cursor=args.cursor)
+    if args.desk_command == "continue-codex":
+        return control.continue_codex(records, args.controller, args.cwd, args.thread, prompt_from(args))
     if args.desk_command == "transcript":
         return control.transcript(records, args.controller, args.target, args.limit)
     if args.desk_command == "message":

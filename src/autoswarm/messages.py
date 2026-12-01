@@ -256,7 +256,9 @@ def deliver_to_host(records, message_id):
         except Exception as error:
             # The main host can still receive the original mail through its
             # current tool flow. A broken notification never loses the mail.
-            receipt(records, message, "queued", error_code=getattr(error, "code", "host_message_failed"), error=str(error))
+            code = getattr(error, "code", "host_message_failed")
+            state = "needs_attention" if code in {"native_session_mismatch", "native_delivery_uncertain"} else "queued"
+            receipt(records, message, state, error_code=code, error=str(error))
         return inspect(records, message_id)
     finally:
         lease.close()
@@ -424,7 +426,8 @@ class Mailbox:
         self.active_messages = []
 
     def mail(self):
-        return [m for m in pending(self.records, self.task["agent_id"]) if m["message_id"] not in self.blocked]
+        excluded = self.blocked.union(m["message_id"] for m in [*self.native.initial_messages, *self.active_messages])
+        return [m for m in pending(self.records, self.task["agent_id"]) if m["message_id"] not in excluded]
 
     def failed(self, error):
         """Keep a communication failure separate from the original work."""
@@ -493,10 +496,14 @@ class Mailbox:
             text = envelope(self.task, values)
             if self.interrupting and not self.task.get("message_only"):
                 text += "\nThe previous turn was interrupted for communication. Reply promptly, then continue your unfinished original assignment from the current workspace state."
-            self.native.continue_turn(text, [item for message in values for item in message.get("attachments", [])])
-            for message in values:
-                receipt(self.records, message, "submitted", mechanism="native_followup", call_id=self.task["call_id"])
             self.active_messages = values
+            attachments = [item for message in values for item in message.get("attachments", [])]
+            if self.task["provider"] == "codex":
+                self.native.continue_turn(text, attachments, codex_mail=values, mechanism="native_followup")
+            else:
+                self.native.continue_turn(text, attachments)
+                for message in values:
+                    receipt(self.records, message, "submitted", mechanism="native_followup", call_id=self.task["call_id"])
             if self.interrupting:
                 self.saved = None
             self.interrupting = False

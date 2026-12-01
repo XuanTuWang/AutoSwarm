@@ -166,14 +166,15 @@ class Native:
             self.initial_messages = values
             text += envelope(self.task, values)
             self.next_attachments = [item for value in values for item in value.get("attachments", [])]
-            for value in values:
-                receipt(self.broker.records, value, "submitted", mechanism="native_resume", call_id=self.task["call_id"])
+            if self.task["provider"] != "codex":
+                for value in values:
+                    receipt(self.broker.records, value, "submitted", mechanism="native_resume", call_id=self.task["call_id"])
         else:
             text += note(self.task.get("attachments"))
             self.next_attachments = self.task.get("attachments", [])
         return text
 
-    def continue_turn(self, text, attachments=None):
+    def continue_turn(self, text, attachments=None, *, codex_mail=(), mechanism=None):
         """Start a turn; its images go to the agent natively where it accepts them (the text names every attachment)."""
         from .attachments import data, images as pictures
         if attachments is None:
@@ -198,7 +199,14 @@ class Native:
             mention, self.mention = getattr(self, "mention", None), None
             # Codex reads a local image itself (as its -i option does) and keeps it in the session.
             local_images = [{"type": "localImage", "path": item["path"]} for item in images]
-            self.request("turn/start", {"threadId": self.output.session_id, "input": [{"type": "text", "text": text}, *local_images, *([mention] if mention else [])], **{key: options[key] for key in ("model", "effort") if key in options}}, lambda value: setattr(self, "turn_id", value.get("turn", {}).get("id")))
+            def accepted(value):
+                self.turn_id = value["turn"]["id"]
+                if codex_mail:
+                    from .messages import receipt
+                    for message in codex_mail:
+                        receipt(self.broker.records, message, "submitted", mechanism=mechanism,
+                                call_id=self.task["call_id"], turn_id=self.turn_id)
+            self.request("turn/start", {"threadId": self.output.session_id, "input": [{"type": "text", "text": text}, *local_images, *([mention] if mention else [])], **{key: options[key] for key in ("model", "effort") if key in options}}, accepted)
         elif self.task["provider"] == "claude-code":
             content = [{"type": "text", "text": text}, *({"type": "image", "source": {"type": "base64", "media_type": item["mime"], "data": data(item)}} for item in images)] if images else text
             self.send({"type": "user", "session_id": self.output.session_id or "", "message": {"role": "user", "content": content}, "parent_tool_use_id": None})
@@ -291,8 +299,12 @@ class Native:
                 self.request("thread/resume" if self.task.get("native_session_id") else "thread/start", options, started)
 
             def started(value):
-                self.session(value["thread"]["id"])
-                self.continue_turn(self.initial_prompt())
+                session = value["thread"]["id"]
+                if self.task.get("native_session_id") and self.task["native_session_id"] != session:
+                    raise SwarmError("native_session_mismatch", "Codex resumed a different thread; the prompt was not sent")
+                self.session(session)
+                text = self.initial_prompt()
+                self.continue_turn(text, codex_mail=self.initial_messages, mechanism="native_resume")
 
             self.request("initialize", {"clientInfo": {"name": "autoswarm-child", "version": __version__}}, initialized)
         elif self.task["provider"] == "claude-code":

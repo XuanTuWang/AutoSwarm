@@ -9,6 +9,10 @@ contextBridge.exposeInMainWorld('desk', {
   reveal: id => ipcRenderer.invoke('desk:reveal', id),
   native: agentId => ipcRenderer.invoke('desk:native', agentId),
   history: (id, before) => ipcRenderer.invoke('desk:history', id, before),
+  chooseCodexProject: () => ipcRenderer.invoke('desk:codex-project'),
+  findCodexThreads: (cwd, title, cursor) => ipcRenderer.invoke('desk:find-codex', cwd, title, cursor),
+  continueCodexThread: (cwd, id, text) => ipcRenderer.invoke('desk:continue-codex', cwd, id, text),
+  codexReceipt: id => ipcRenderer.invoke('desk:codex-receipt', id),
   assistantSend: (text, attachments) => ipcRenderer.invoke('desk:assistant-send', text, attachments),
   message: (target, text, mode, attachments) => ipcRenderer.invoke('desk:message', target, text, mode, attachments),
   // Attachments: pick in a dialog, describe dropped files (by their path on disk), save a pasted image.

@@ -528,6 +528,49 @@ app.whenReady().then(async () => {
   }
   function handle(channel, fn) { ipcMain.handle(channel, (event, ...args) => { if (!trusted(event)) throw Error('Invalid sender'); return fn(...args); }); }
   handle('desk:initial', () => frame);
+  let codexProject, codexReceipt;
+  function receiptView(value) {
+    const { thread_id, agent_id, message_id, call_id, state, outcome, delivery } = value;
+    const code = value.error_code || delivery?.error_code;
+    const error_code = ['native_session_busy', 'native_session_mismatch', 'native_delivery_uncertain'].includes(code) ? code : undefined;
+    return { thread_id, agent_id, message_id, call_id, state, outcome, error_code,
+      delivery: delivery ? { state: delivery.state } : undefined };
+  }
+  function codexControl(cwd) {
+    if (demo || !controlHome || !runtime || !settingsFor(controlHome).binding?.controller_id) {
+      throw Error(i18n.t('请先连接本地记录目录'));
+    }
+    if (cwd !== undefined && (!codexProject || codexProject.generation !== generation || codexProject.path !== cwd)) {
+      throw Error(i18n.t('请先选择项目目录'));
+    }
+    return settingsFor(controlHome).binding.controller_id;
+  }
+  handle('desk:codex-project', async () => {
+    codexControl();
+    const source = generation;
+    const result = await dialog.showOpenDialog(win, { title: i18n.t('选择项目目录'), properties: ['openDirectory'] });
+    if (result.canceled || source !== generation) return null;
+    codexProject = { generation: source, path: result.filePaths[0] };
+    return codexProject.path;
+  });
+  handle('desk:find-codex', (cwd, title, cursor) => {
+    if (typeof cwd !== 'string' || typeof title !== 'string' || !title.trim() || (cursor != null && typeof cursor !== 'string')) throw Error(i18n.t('搜索条件无效'));
+    return cli(['desk', 'find-codex', '--cwd', cwd, '--title=' + title, ...(cursor ? ['--cursor=' + cursor] : [])], '', controlHome, codexControl(cwd));
+  });
+  handle('desk:continue-codex', async (cwd, id, text) => {
+    if (typeof cwd !== 'string' || typeof id !== 'string' || !id || typeof text !== 'string' || !text.trim() || text.length > 200000) throw Error(i18n.t('请选择会话并输入消息'));
+    const source = generation;
+    const result = await cli(['desk', 'continue-codex', '--cwd', cwd, '--thread=' + id, '--input', '-'], text, controlHome, codexControl(cwd));
+    if (source === generation) codexReceipt = { id: result.message_id || result.call_id, generation: source };
+    return receiptView(result);
+  });
+  handle('desk:codex-receipt', async id => {
+    const controller = codexControl();
+    if (typeof id !== 'string' || !codexReceipt || codexReceipt.id !== id || codexReceipt.generation !== generation) throw Error(i18n.t('找不到这条回执'));
+    const result = await cli(['inspect', id], '', controlHome, controller);
+    return receiptView(id.startsWith('msg_') ? { message_id: id, delivery: result.delivery } :
+      { call_id: id, state: result.state, outcome: result.result?.outcome, error_code: result.result?.error_code });
+  });
   handle('desk:choose-home', async () => {
     const result = await dialog.showOpenDialog(win, { title: i18n.t('选择 AUTOSWARM_HOME 记录目录'), properties: ['openDirectory'], defaultPath: preferences.home });
     if (!result.canceled) { preferences.home = result.filePaths[0]; demo = false; save(); await connect(); }

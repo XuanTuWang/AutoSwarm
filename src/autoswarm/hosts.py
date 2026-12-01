@@ -97,14 +97,21 @@ def deliver_codex(parent: dict, result: dict, directory: Path) -> dict:
     thread_id = parent["session_id"]
     message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, result["call_id"] + "/" + result["request_id"])) if result.get("request_id") else str(uuid.UUID(result["call_id"][5:]))
     text = result_message(result, directory)
+    after_turn = result.get("kind") == "user_message" and result.get("delivery_mode") == "after_turn"
     with RPC(endpoint, token) as rpc:
-        rpc.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+        resumed = rpc.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+        if after_turn and (resumed.get("thread") or {}).get("id") != thread_id:
+            raise SwarmError("native_session_mismatch", "The host did not resume the selected Codex thread")
         while True:
             thread = rpc.request("thread/read", {"threadId": thread_id})["thread"]
+            if thread.get("id") != thread_id:
+                raise SwarmError("native_session_mismatch", "The host returned a different Codex thread; the message was not sent")
             status = thread.get("status", {}).get("type")
             data = {"threadId": thread_id, "clientUserMessageId": message_id, "input": [{"type": "text", "text": text}]}
             try:
                 if status == "active":
+                    if after_turn:
+                        raise SwarmError("native_turn_active", "The original Codex turn is active; the message remains queued")
                     turns = rpc.request("thread/turns/list", {"threadId": thread_id, "sortDirection": "desc"}).get("data", [])
                     active = next((turn for turn in turns if turn.get("status") == "inProgress"), None)
                     if active is None:
@@ -114,8 +121,18 @@ def deliver_codex(parent: dict, result: dict, directory: Path) -> dict:
                     return {"state": "delivered", "mechanism": "codex_turn_steer", "turn_id": response.get("turnId"), "continued": True}
                 if status not in {"idle", "notLoaded"}:
                     raise SwarmError("parent_unavailable", f"Parent thread status: {status}")
-                response = rpc.request("turn/start", data)
-                return {"state": "delivered", "mechanism": "codex_turn_start", "turn_id": response.get("turn", {}).get("id"), "continued": True}
+                try:
+                    response = rpc.request("turn/start", data)
+                except RPCError:
+                    raise  # A native rejection is handled below.
+                except (OSError, ValueError, SwarmError) as error:
+                    if after_turn:
+                        raise SwarmError("native_delivery_uncertain", "Check the original conversation before resending") from error
+                    raise
+                turn_id = (response.get("turn") or {}).get("id") if isinstance(response, dict) else None
+                if after_turn and not turn_id:
+                    raise SwarmError("native_delivery_uncertain", "Codex did not confirm the new turn ID")
+                return {"state": "delivered", "mechanism": "codex_turn_start", "turn_id": turn_id, "continued": True}
             except RPCError as error:
                 # Native turn preconditions arbitrate a busy/idle race.
                 if any(word in str(error).lower() for word in ("no active turn", "expectedturnid", "expected turn", "already has an active", "turn is not active")):

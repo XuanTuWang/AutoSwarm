@@ -6,6 +6,7 @@ import { combine, activity, turns } from './streams.mjs';
 import { processView } from './stream-ui.mjs';
 import { workerPreview, workerStatus, elapsed } from './worker-view.mjs';
 import { icon } from './icons.mjs';
+import { openCodexHistory } from './codex-history.mjs';
 import { workSummary, liveSteps, latestActivity, durationText } from './turn-view.mjs';
 import { questionForm, encodeAnswer, describeRequest } from './interactions.mjs';
 import { t, t as tr, setLanguage, language, locale, LANGUAGES } from './i18n.mjs';
@@ -467,6 +468,7 @@ function sidebar() {
     <button class="assistant-link ${overview && !composing ? 'active' : ''}" data-action="overview" title="${t('私人助理')}">${brand(18)}<span class="sidebar-text"><strong>${t('私人助理')}</strong></span>${waiting ? `<span class="count-tag sidebar-text" title="${t('{count} 件等你决定', { count: waiting })}">${t('{count} 等你', { count: waiting })}</span><i class="attention-dot" aria-hidden="true"></i>` : ''}</button>
     <div class="nav-label"><span>${t('工作区')}</span><button class="nav-icon" data-action="search" title="${t('查找会话')}" aria-label="${t('查找会话')}" aria-expanded="${searchOpen || !!search}">${icon('search')}</button><button class="nav-icon" data-action="new-session" title="${t('新会话')}" aria-label="${t('新会话')}">${icon('plus')}</button></div>
     ${searchOpen || search ? `<div class="search-box"><span class="search-glyph">${icon('search')}</span><input id="search" placeholder="${t('查找会话或目录')}" aria-label="${t('查找会话')}" value="${escape(search)}"></div>` : ''}
+    <button class="history-nav" data-action="codex-history" title="${t('查找 Codex 历史会话')}" aria-label="${t('查找 Codex 历史会话')}">${icon('folder-open')}<span class="sidebar-text">${t('查找 Codex 历史会话')}</span></button>
     <div class="session-list">${[...groups.entries()].map(group).join('') || `<p class="nav-empty">${search ? t('没有匹配的会话') : t('还没有会话')}</p>`}</div>
     <div class="sidebar-bottom">${updateButton()}<div class="source-info" title="${escape(data.home || '')}"><span class="connection-dot ${status === 'ready' ? 'connected' : ''}"></span><span class="sidebar-text"><strong>${escape(context[0])}</strong><small>${escape(context[1])}</small></span></div><button class="settings-button" data-action="settings" title="${t('连接与设置')}">${icon('settings')}<span class="sidebar-text">${t('设置')}</span></button></div></aside>`;
 }
@@ -1035,6 +1037,10 @@ document.addEventListener('click', async event => {
       case 'theme': await chooseTheme(isDark() ? 'light' : 'dark'); break;
       case 'preview': preview.toggle(); break;
       case 'search': searchOpen = !searchOpen || !!search; render(); document.querySelector('#search')?.focus(); break;
+      case 'codex-history':
+        if (isDemo || !desk.findCodexThreads) showToast(t('连接本地记录目录后即可查找 Codex 历史会话。'));
+        else openCodexHistory(document.querySelector('#codex-history'), desk);
+        break;
       case 'new-session': workerId = null; overview = false; composing = true; sessionError = ''; openMenu = null; wantSkill(draftValue('provider') || 'claude-code'); render(); document.querySelector('#session-input')?.focus(); break;
       case 'session-workspace': {
         if (isDemo || !desk.sessionWorkspace) { showToast(t('演示中不能选择目录；连接本地记录后即可新建会话。')); break; }
@@ -1093,6 +1099,7 @@ function receive(frame) {
   let changedHome = false;
   const priorAssistantSettings = assistantSettings;
   const wasDemo = isDemo;
+  if (frame.event === 'connecting' || (frame.event === 'snapshot' && (lastHome !== frame.data.home || wasDemo !== frame.demo))) document.querySelector('#codex-history').close();
   if (frame.event === 'connecting') { streamEpoch++; nativeCache.clear(); streamCache.clear(); loaded.clear(); reading.clear(); assistantSubmitting = false; assistantError = ''; }
   if (frame.theme && frame.theme !== themeChoice) { themeChoice = frame.theme; applyTheme(); }
   isDemo = frame.demo; python = frame.python; assistantSettings = frame.assistantSettings || {};

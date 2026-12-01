@@ -17,6 +17,8 @@
     "test:ui": "node tests/smoke.cjs",
     "pretest:browser": "npm run build",
     "test:browser": "node tests/browser.cjs",
+    "pretest:codex-history": "npm run build",
+    "test:codex-history": "node tests/codex-history.cjs",
     "prepack": "npm run build && node scripts/fetch-python.cjs",
     "pack": "electron-builder --dir --win",
     "predist": "npm run build && node scripts/fetch-python.cjs",

@@ -400,7 +400,97 @@ def message(records, controller, target, prompt, *, mode="after_turn", attachmen
     return messages.inspect(records, value["message_id"])
 
 
-def _external(records, destination):
+def _codex_recipient(records, controller, workspace, thread_id):
+    """Locate the retained owner before creating a runner for a discovered thread."""
+    matches = []
+    for path in (records.home / "agents").glob("*/agent.json"):
+        try:
+            agent = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(agent, dict):
+            continue
+        binding = agent.get("parent") if isinstance(agent.get("parent"), dict) else {}
+        bound = binding.get("host") == "codex" and binding.get("session_id") == thread_id
+        if agent.get("call_id"):
+            try:
+                directory, task = records.require(agent["call_id"])
+                if task.get("provider") != "codex":
+                    if bound:
+                        raise SwarmError("codex_binding_mismatch", "The selected Codex binding now belongs to another provider")
+                    continue
+                session = ((read_json(directory / "result.json") or {}).get("native_session_id") or
+                           (read_json(directory / "handle.json") or {}).get("native_session_id") or task.get("native_session_id"))
+            except (OSError, ValueError, TypeError, AttributeError, SwarmError) as error:
+                if bound:
+                    raise SwarmError("codex_binding_mismatch", "The selected Codex binding cannot be verified") from error
+                continue  # An unrelated retained agent may point at an old or unreadable call.
+            if session != thread_id:
+                if bound:
+                    raise SwarmError("codex_binding_mismatch", "The retained agent no longer owns the selected Codex thread")
+                continue
+            if task.get("agent_id", task["call_id"]) != path.parent.name or task.get("controller_id") != agent.get("owner_id"):
+                raise SwarmError("codex_binding_mismatch", "The retained call and agent disagree about ownership")
+            recorded_workspace = task["workspace"]
+        elif bound:
+            recorded_workspace = binding.get("workspace")
+        else:
+            continue
+        if (agent.get("agent_id") != path.parent.name or (recorded_workspace and
+                Path(recorded_workspace).expanduser().resolve() != Path(workspace))):
+            raise SwarmError("codex_binding_mismatch", "The retained Codex binding does not match the selected workspace")
+        if agent.get("owner_id") != controller and not (bound and agent.get("owner_id") is None):
+            raise SwarmError("codex_thread_owned", "Address this managed conversation through its existing owner")
+        matches.append(agent)
+    if len(matches) > 1:
+        raise SwarmError("ambiguous_codex_binding", "More than one retained agent refers to this Codex thread")
+    return matches[0] if matches else None
+
+
+def continue_codex(records, controller, workspace, thread_id, prompt):
+    """Continue only the human-selected native thread in its verified workspace."""
+    from .codex_threads import require_thread
+    _human(records, controller)
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise SwarmError("invalid_input", "Provide a message for the selected conversation")
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise SwarmError("invalid_input", "Provide the exact Codex thread ID")
+    # Concurrent selections must find the first runner's retained binding before dispatching again.
+    key = uuid.uuid5(uuid.NAMESPACE_URL, "autoswarm-desk:codex:" + thread_id).hex
+    with platform.bookkeeping_lease(records.home / "desk-input" / (key + ".lock")):
+        selected = require_thread(records, workspace, thread_id)
+        workspace = selected["workspace"]
+        agent = _codex_recipient(records, controller, workspace, selected["id"])
+        retry_call = None
+        if agent and agent.get("call_id") and not agent.get("parent") and agent.get("owner_id") == controller:
+            last = read_json(records.call(agent["call_id"]) / "result.json") or {}
+            if last.get("error_code") == "native_session_busy" and not messages.pending(records, agent["agent_id"]):
+                retry_call = agent["call_id"]
+        if agent and not retry_call:
+            sent = messages.send(records, agent["agent_id"], prompt, sender=controller, kind="user_message",
+                                 internal=True, delivery_mode="after_turn")
+            if not agent.get("call_id"):
+                _external(records, agent, selected_workspace=workspace)
+            raw = messages.inspect(records, sent["message_id"])["delivery"]
+            delivery = {key: raw[key] for key in ("state", "mechanism", "call_id", "turn_id") if key in raw}
+            if raw.get("error_code") in {"native_turn_active", "native_session_busy", "native_session_mismatch", "native_delivery_uncertain"}:
+                delivery["error_code"] = raw["error_code"]
+            return {"thread_id": selected["id"], "agent_id": agent["agent_id"], "message_id": sent["message_id"],
+                    "state": delivery["state"], "delivery": delivery}
+        if retry_call:
+            info = engine.resume(records, retry_call, prompt, return_mode="wait", delegate_approvals=False)
+        else:
+            info = engine.start_call(records, "codex", prompt, workspace, native_session_id=selected["id"],
+                                     controller=controller, return_mode="wait", delegate_approvals=False)
+        result = info.get("result") or {}
+        response = {"thread_id": selected["id"], "agent_id": info["agent_id"], "call_id": info["call_id"],
+                    "state": info["state"], "outcome": result.get("outcome")}
+        if result.get("outcome") == "failed" and result.get("error_code") in {"native_session_busy", "native_session_mismatch"}:
+            response["error_code"] = result["error_code"]
+        return response
+
+
+def _external(records, destination, *, selected_workspace=None):
     """Resume only the exact bound native thread, never a new replacement chat.
 
     A native host with no live endpoint can accept a durable queued message.
@@ -412,18 +502,22 @@ def _external(records, destination):
     if not values:
         return
     binding = destination.get("parent") or {}
-    native = conversation(binding)
+    native = conversation(binding, detail=False)
+    if selected_workspace and native.get("workspace") and Path(native["workspace"]).resolve() != Path(selected_workspace):
+        for value in values:
+            messages.receipt(records, value, "needs_attention", error="The Codex thread's workspace changed; select it again")
+        return
     if binding.get("endpoint") and binding.get("host") in {"codex", "opencode"}:
         for value in values:
             if value.get("delivery_mode") == "after_turn" and native.get("busy") is True:
                 continue
             messages.deliver_to_host(records, value["message_id"])
         return
-    if not native or native.get("busy") is None:
+    if not selected_workspace and (not native or native.get("busy") is None):
         for value in values:
             messages.receipt(records, value, "needs_attention", error="未连接到这个主控的原生会话。请连接原会话后重试；消息尚未发送。")
         return
-    if native["busy"]:
+    if native.get("busy"):
         for value in values:
             prior = messages.inspect(records, value["message_id"])["delivery"]
             if prior.get("reason") != "native_turn_active":
@@ -436,7 +530,7 @@ def _external(records, destination):
                 messages.wake(records, target)
                 return
             engine.start_call(records, binding["host"], "Respond to the incoming human messages in this conversation.",
-                              native["workspace"], native_session_id=binding["session_id"], agent_id=target,
+                              selected_workspace or native["workspace"], native_session_id=binding["session_id"], agent_id=target,
                               return_mode="wait", delegate_approvals=False, message_only=True)
     except SwarmError as error:
         if error.code == "session_busy":

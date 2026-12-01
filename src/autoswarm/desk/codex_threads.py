@@ -1,0 +1,108 @@
+"""Find interactive Codex threads using the native account-scoped history list."""
+import re
+from pathlib import Path
+
+from autoswarm import __version__
+from autoswarm.models import _Lines, _rpc
+from autoswarm.providers import invocation
+from autoswarm.records import SwarmError
+
+
+def _workspaces(workspace):
+    if not workspace or not isinstance(workspace, (str, Path)):
+        raise SwarmError("invalid_workspace", "Select a workspace directory")
+    try:
+        path = Path(workspace).expanduser().absolute()
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise SwarmError("invalid_workspace", "Could not resolve the selected workspace directory") from error
+    return resolved, str(resolved) if path == resolved else [str(path), str(resolved)]
+
+
+def _release(init):
+    # Older app-servers silently ignore unknown fields. 0.168.0 is the first
+    # stable release with currentAccountOnly; never send a list request to an older one.
+    user_agent = init.get("userAgent") if isinstance(init, dict) else None
+    if isinstance(user_agent, str):
+        version = re.match(r"[^/\r\n]+/(\d+)\.(\d+)\.(\d+)([^\s]*)", user_agent)
+        if version:
+            release = tuple(map(int, version.group(1, 2, 3)))
+            if release > (0, 168, 0) or (release == (0, 168, 0) and not version[4].startswith("-")):
+                return release
+    raise SwarmError("codex_threads_unsupported", "Account-scoped thread discovery requires Codex 0.168.0 or newer")
+
+
+def _metadata(item, workspace, title_term, thread_id):
+    """Copy only the fields shown in the picker. An untitled thread has no preview fallback."""
+    if not isinstance(item, dict) or not isinstance(item.get("cwd"), str):
+        return None
+    path = Path(item["cwd"])
+    try:
+        if not path.is_absolute() or (path != workspace and path.resolve() != workspace):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    native_id, name = item.get("id"), item.get("name") or ""
+    if not isinstance(native_id, str) or not native_id or (thread_id and native_id != thread_id):
+        return None
+    if not isinstance(name, str) or title_term not in name.casefold():
+        return None
+    timestamp = item.get("updatedAt")
+    return {"id": native_id, "title": name, "workspace": str(workspace),
+            "updated_at": timestamp if type(timestamp) is int else None}
+
+
+def _page(records, selected, title, cursor, thread_id=None):
+    workspace, cwd_filter = _workspaces(selected)
+    command = invocation({"provider": "codex"}, records.config())
+    # An empty provider list also includes this account's threads from a previous model provider.
+    params = {"currentAccountOnly": True, "archived": False, "cwd": cwd_filter, "modelProviders": [],
+              "sortKey": "updated_at", "limit": 50}
+    if title:
+        params["searchTerm"] = title
+    try:
+        with _Lines(command) as lines:
+            init = _rpc(lines, 1, "initialize", {"clientInfo": {"name": "autoswarm", "version": __version__}})
+            lines.send({"method": "initialized", "params": {}})
+            release = _release(init)
+            if thread_id and release >= (0, 171, 0):
+                params["includedThreadIds"] = [thread_id]
+            seen = set()
+            request_id = 2
+            title_term = title.casefold()
+            while True:
+                if cursor is not None:
+                    seen.add(cursor)
+                    params["cursor"] = cursor
+                result = _rpc(lines, request_id, "thread/list", params)
+                if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                    raise SwarmError("invalid_thread_list", "Codex returned an invalid thread list")
+                cursor = result.get("nextCursor")
+                if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen):
+                    raise SwarmError("invalid_thread_list", "Codex returned an invalid pagination cursor")
+                rows = [row for item in result["data"] if (row := _metadata(item, workspace, title_term, thread_id))]
+                if rows or cursor is None:
+                    return {"threads": rows, "next_cursor": cursor}
+                request_id += 1
+    except (SwarmError, OSError) as error:
+        if isinstance(error, SwarmError) and error.code not in {"catalog_unavailable", "native_auth_required"}:
+            raise
+        # Provider stderr and arbitrary protocol errors can contain conversation text.
+        raise SwarmError("codex_threads_unavailable", "Could not list the Codex threads visible to this account") from error
+
+
+def find(records, workspace, title="", cursor=None):
+    """Return a metadata-only page; pass its opaque cursor to get the next one."""
+    if not isinstance(title, str) or (cursor is not None and (not isinstance(cursor, str) or not cursor)):
+        raise SwarmError("invalid_input", "Provide a title string and a valid pagination cursor")
+    return _page(records, workspace, title, cursor)
+
+
+def require_thread(records, workspace, thread_id):
+    """Verify an exact ID through the same visible list before using it."""
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise SwarmError("invalid_input", "Provide the exact Codex thread ID")
+    page = _page(records, workspace, "", None, thread_id)
+    if page["threads"]:
+        return page["threads"][0]
+    raise SwarmError("codex_thread_not_found", "This Codex thread is not visible in the selected workspace")
