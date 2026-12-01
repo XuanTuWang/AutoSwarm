@@ -400,67 +400,20 @@ def message(records, controller, target, prompt, *, mode="after_turn", attachmen
     return messages.inspect(records, value["message_id"])
 
 
-def _codex_recipient(records, controller, workspace, thread_id):
-    """Locate the retained owner before creating a runner for a discovered thread."""
-    matches = []
-    for path in (records.home / "agents").glob("*/agent.json"):
-        try:
-            agent = read_json(path)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(agent, dict):
-            continue
-        binding = agent.get("parent") if isinstance(agent.get("parent"), dict) else {}
-        bound = binding.get("host") == "codex" and binding.get("session_id") == thread_id
-        if agent.get("call_id"):
-            try:
-                directory, task = records.require(agent["call_id"])
-                if task.get("provider") != "codex":
-                    if bound:
-                        raise SwarmError("codex_binding_mismatch", "The selected Codex binding now belongs to another provider")
-                    continue
-                session = ((read_json(directory / "result.json") or {}).get("native_session_id") or
-                           (read_json(directory / "handle.json") or {}).get("native_session_id") or task.get("native_session_id"))
-            except (OSError, ValueError, TypeError, AttributeError, SwarmError) as error:
-                if bound:
-                    raise SwarmError("codex_binding_mismatch", "The selected Codex binding cannot be verified") from error
-                continue  # An unrelated retained agent may point at an old or unreadable call.
-            if session != thread_id:
-                if bound:
-                    raise SwarmError("codex_binding_mismatch", "The retained agent no longer owns the selected Codex thread")
-                continue
-            if task.get("agent_id", task["call_id"]) != path.parent.name or task.get("controller_id") != agent.get("owner_id"):
-                raise SwarmError("codex_binding_mismatch", "The retained call and agent disagree about ownership")
-            recorded_workspace = task["workspace"]
-        elif bound:
-            recorded_workspace = binding.get("workspace")
-        else:
-            continue
-        if (agent.get("agent_id") != path.parent.name or (recorded_workspace and
-                Path(recorded_workspace).expanduser().resolve() != Path(workspace))):
-            raise SwarmError("codex_binding_mismatch", "The retained Codex binding does not match the selected workspace")
-        if agent.get("owner_id") != controller and not (bound and agent.get("owner_id") is None):
-            raise SwarmError("codex_thread_owned", "Address this managed conversation through its existing owner")
-        matches.append(agent)
-    if len(matches) > 1:
-        raise SwarmError("ambiguous_codex_binding", "More than one retained agent refers to this Codex thread")
-    return matches[0] if matches else None
-
-
 def continue_codex(records, controller, workspace, thread_id, prompt):
     """Continue only the human-selected native thread in its verified workspace."""
     from .codex_threads import require_thread
+    from autoswarm.handoff import recipient, thread_lease
     _human(records, controller)
     if not isinstance(prompt, str) or not prompt.strip():
         raise SwarmError("invalid_input", "Provide a message for the selected conversation")
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise SwarmError("invalid_input", "Provide the exact Codex thread ID")
     # Concurrent selections must find the first runner's retained binding before dispatching again.
-    key = uuid.uuid5(uuid.NAMESPACE_URL, "autoswarm-desk:codex:" + thread_id).hex
-    with platform.bookkeeping_lease(records.home / "desk-input" / (key + ".lock")):
+    with thread_lease(records, thread_id):
         selected = require_thread(records, workspace, thread_id)
         workspace = selected["workspace"]
-        agent = _codex_recipient(records, controller, workspace, selected["id"])
+        agent = recipient(records, controller, workspace, selected["id"])
         retry_call = None
         if agent and agent.get("call_id") and not agent.get("parent") and agent.get("owner_id") == controller:
             last = read_json(records.call(agent["call_id"]) / "result.json") or {}

@@ -36,6 +36,8 @@ def _metadata(item, workspace, title_term, thread_id):
     """Copy only the fields shown in the picker. An untitled thread has no preview fallback."""
     if not isinstance(item, dict) or not isinstance(item.get("cwd"), str):
         return None
+    if item.get("parentThreadId") or (isinstance(item.get("source"), dict) and "subAgent" in item["source"]):
+        return None
     path = Path(item["cwd"])
     try:
         if not path.is_absolute() or (path != workspace and path.resolve() != workspace):
@@ -106,3 +108,14 @@ def require_thread(records, workspace, thread_id):
     if page["threads"]:
         return page["threads"][0]
     raise SwarmError("codex_thread_not_found", "This Codex thread is not visible in the selected workspace")
+
+
+def find_for_caller(records, workspace, title, cursor=None):
+    """Show a managed caller only native threads it can already address."""
+    from autoswarm import handoff, managed_handoff
+    source, _ = handoff._source(records, workspace, create=False)
+    page = find(records, workspace, title, cursor)
+    if source.get("call_id"):
+        _, visible = managed_handoff._bindings(records, workspace, "codex", source)
+        page = {**page, "threads": [row for row in page["threads"] if row["id"] in visible]}
+    return page

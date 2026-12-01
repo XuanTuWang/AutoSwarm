@@ -54,6 +54,11 @@ def running_agent(records, parent):
     return None
 
 
+def parent_id(parent):
+    key = json.dumps({key: parent.get(key) for key in ("host", "session_id", "host_instance")}, sort_keys=True)
+    return "main_" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def identity(records, explicit=None, parent=None):
     if os.environ.get("AUTOSWARM_CALL_ID"):
         return agent(records, records.require(os.environ["AUTOSWARM_CALL_ID"])[1].get("agent_id", os.environ["AUTOSWARM_CALL_ID"]))["agent_id"]
@@ -67,8 +72,7 @@ def identity(records, explicit=None, parent=None):
         running = running_agent(records, parent)
         if running:
             return running
-        key = json.dumps({key: parent.get(key) for key in ("host", "session_id", "host_instance")}, sort_keys=True)
-        value = "main_" + hashlib.sha256(key.encode()).hexdigest()[:32]
+        value = parent_id(parent)
         path = agent_path(records, value) / "agent.json"
         if not path.exists():
             write_json(path, {"agent_id": value, "parent": parent, "owner_id": None, "call_id": None})
@@ -170,14 +174,28 @@ def pending(records, target, *, include_issues=True):
 
 
 def receive(records, target, *, mark=True):
-    values = pending(records, target)
+    # A project handoff promises delivery as a new native turn. A worker's
+    # mid-turn wait/receive call must not consume it ahead of that boundary.
+    values = [m for m in pending(records, target) if m.get("kind") != "project_handoff"]
     if mark:
         for value in values:
             receipt(records, value, "delivered", mechanism="tool_result")
     return values
 
 
-def send(records, target, content, *, sender=None, interrupt=False, reply_to=None, kind="agent_message", internal=False, delivery_mode=None, attachments=None):
+def can_send(source, destination):
+    sender, target = source["agent_id"], destination["agent_id"]
+    if destination.get("owner_id") == sender:
+        return True
+    if not source.get("call_id"):
+        return False
+    return target == source.get("owner_id") or (
+        destination.get("owner_id") == source.get("owner_id")
+        and any(key in source.get("peers", []) for key in (target, destination.get("name")))
+    )
+
+
+def send(records, target, content, *, sender=None, interrupt=False, reply_to=None, kind="agent_message", internal=False, delivery_mode=None, attachments=None, native_target=None):
     sender = sender or identity(records)
     target = resolve(records, target, sender)
     source, destination = agent(records, sender), agent(records, target)
@@ -187,20 +205,20 @@ def send(records, target, content, *, sender=None, interrupt=False, reply_to=Non
         original = read_json(location(records, reply_to) / "message.json")
         if original["to"] != sender or original["from"] != target:
             raise SwarmError("reply_mismatch", "Reply only to a message addressed to this conversation")
-    elif not internal and source.get("call_id") and target != source.get("owner_id") and destination.get("owner_id") != sender:
-        allowed = source.get("peers", [])
-        if destination.get("owner_id") != source.get("owner_id") or not any(x in allowed for x in (target, destination.get("name"))):
+    elif not internal and not can_send(source, destination):
+        if source.get("call_id"):
             raise SwarmError("peer_not_allowed", "The assigning parent did not authorize communication with this peer")
-    elif not internal and not source.get("call_id") and destination.get("owner_id") != sender:
         raise SwarmError("peer_not_allowed", "This conversation belongs to another controller")
     message_id = "msg_" + uuid.uuid4().hex
     message = {"kind": kind, "message_id": message_id, "from": sender, "to": target, "content": content,
                "interrupt": interrupt, "reply_to": reply_to, "created_at": now()}
     if delivery_mode:
         message["delivery_mode"] = delivery_mode
+    if native_target:
+        message["native_target"] = native_target
     # Attachments given with the message, and saved attachments it names (an agent handing one to a peer).
     from . import attachments as attached
-    found = attached.merge(attachments, [] if internal else attached.mentioned(records, content))
+    found = attached.merge(attachments, [] if internal or native_target else attached.mentioned(records, content))
     if found:
         message["attachments"] = found
     path = agent_path(records, target) / "messages" / message_id
@@ -416,6 +434,19 @@ def wait(records, message_id, *, sender=None, mark=True, block=True):
         time.sleep(0.1)
 
 
+def for_native(records, task, session_id, values):
+    """A handoff to a selected conversation cannot follow a rebound agent address."""
+    result = []
+    for message in values:
+        target = message.get("native_target")
+        if target and target != {"provider": task["provider"], "id": session_id}:
+            issue(records, task["agent_id"], message, "native_session_mismatch",
+                  "The runner has a different native conversation. The follow-up was not sent.")
+        else:
+            result.append(message)
+    return result
+
+
 class Mailbox:
     """A runner's turn boundaries and cooperative live input."""
     def __init__(self, records, task, native):
@@ -427,7 +458,9 @@ class Mailbox:
 
     def mail(self):
         excluded = self.blocked.union(m["message_id"] for m in [*self.native.initial_messages, *self.active_messages])
-        return [m for m in pending(self.records, self.task["agent_id"]) if m["message_id"] not in excluded]
+        values = [m for m in pending(self.records, self.task["agent_id"]) if m["message_id"] not in excluded]
+        session = getattr(getattr(self.native, "output", None), "session_id", None)
+        return for_native(self.records, self.task, session, values)
 
     def failed(self, error):
         """Keep a communication failure separate from the original work."""
@@ -447,7 +480,7 @@ class Mailbox:
         if self.task["provider"] in {"codex", "muse"} and not self.native.turn_id:
             return  # Wait for the native turn acknowledgement, not a deadline.
         for message in self.mail():
-            if message.get("kind") == "user_message" and message.get("delivery_mode") == "after_turn":
+            if message.get("delivery_mode") == "after_turn":
                 continue
             def accepted(_, message=message):
                 receipt(self.records, message, "submitted", mechanism="native_input", call_id=self.task["call_id"])
@@ -486,6 +519,17 @@ class Mailbox:
                 for name, value in vars(self.saved).items():
                     setattr(output, name, value)
             return True
+        if not self.interrupting:
+            completed = self.active_messages or self.native.initial_messages
+            for message in completed:
+                if not message.get("native_target"):
+                    continue
+                if message["native_target"] == {"provider": self.task["provider"], "id": output.session_id}:
+                    receipt(self.records, message, "delivered", mechanism="native_turn_completed",
+                            call_id=self.task["call_id"])
+                else:
+                    issue(self.records, self.task["agent_id"], message, "native_delivery_uncertain",
+                          "The host finished a turn under a different session ID.")
         if not self.interrupting and self.saved is None:
             self.saved = replace(output)
         for value in pending(self.records, self.task["agent_id"]):

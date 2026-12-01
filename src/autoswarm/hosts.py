@@ -34,7 +34,21 @@ def detect_parent() -> dict | None:
     return None
 
 
+def local_codex_endpoint():
+    """The native control socket for this Codex home, when supported and present."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    socket = home / "app-server-control" / "app-server-control.sock"
+    try:
+        if socket.is_socket():
+            return "unix://" + str(socket)
+    except OSError:
+        pass
+    return None
+
+
 def result_message(result: dict, directory: Path) -> str:
+    if result.get("kind") == "project_handoff":
+        return f"AutoSwarm collaboration message from {result['from']}.\n\n{result['content']}"
     if result.get("kind") == "user_message":
         return result["content"]
     if result.get("kind") in {"approval_required", "interaction_required"}:
@@ -89,7 +103,7 @@ def _http(parent: dict, method: str, path: str, body=None, *, timeout=None):
         return json.loads(value) if value else None
 
 
-def deliver_codex(parent: dict, result: dict, directory: Path) -> dict:
+def deliver_codex(parent: dict, result: dict, directory: Path, *, loaded_only=False) -> dict | None:
     endpoint = parent.get("endpoint")
     if not endpoint:
         raise SwarmError("parent_endpoint_required", "No connection to the original Codex host; use wait/receive or bind its app-server endpoint")
@@ -97,16 +111,41 @@ def deliver_codex(parent: dict, result: dict, directory: Path) -> dict:
     thread_id = parent["session_id"]
     message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, result["call_id"] + "/" + result["request_id"])) if result.get("request_id") else str(uuid.UUID(result["call_id"][5:]))
     text = result_message(result, directory)
-    after_turn = result.get("kind") == "user_message" and result.get("delivery_mode") == "after_turn"
-    with RPC(endpoint, token) as rpc:
-        resumed = rpc.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
-        if after_turn and (resumed.get("thread") or {}).get("id") != thread_id:
-            raise SwarmError("native_session_mismatch", "The host did not resume the selected Codex thread")
+    after_turn = result.get("kind") in {"user_message", "project_handoff"} and result.get("delivery_mode") == "after_turn"
+    try:
+        connection = RPC(endpoint, token)
+    except (OSError, ValueError, SwarmError):
+        if loaded_only or result.get("kind") == "project_handoff":
+            return None
+        raise
+    with connection as rpc:
+        if not loaded_only:
+            try:
+                resumed = rpc.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+            except (OSError, ValueError, SwarmError) as error:
+                if result.get("kind") != "project_handoff":
+                    raise
+                if "already has an active writer" in str(error).lower():
+                    raise SwarmError("native_session_busy", "Codex still holds the selected thread") from error
+                return None  # This endpoint never accepted a prompt; try the native provider.
+            if after_turn and (resumed.get("thread") or {}).get("id") != thread_id:
+                raise SwarmError("native_session_mismatch", "The host did not resume the selected Codex thread")
         while True:
-            thread = rpc.request("thread/read", {"threadId": thread_id})["thread"]
+            try:
+                params = {"threadId": thread_id, "includeTurns": False} if loaded_only else {"threadId": thread_id}
+                thread = rpc.request("thread/read", params)["thread"]
+            except (OSError, ValueError, KeyError, SwarmError):
+                if loaded_only or result.get("kind") == "project_handoff":
+                    return None
+                raise
             if thread.get("id") != thread_id:
                 raise SwarmError("native_session_mismatch", "The host returned a different Codex thread; the message was not sent")
             status = thread.get("status", {}).get("type")
+            if loaded_only and status not in {"idle", "active"}:
+                return None
+            if result.get("kind") == "project_handoff" and (not thread.get("cwd") or
+                    Path(thread["cwd"]).resolve() != Path(result["workspace"])):
+                raise SwarmError("handoff_workspace_mismatch", "The thread is no longer in the authorized project")
             data = {"threadId": thread_id, "clientUserMessageId": message_id, "input": [{"type": "text", "text": text}]}
             try:
                 if status == "active":
@@ -136,7 +175,11 @@ def deliver_codex(parent: dict, result: dict, directory: Path) -> dict:
             except RPCError as error:
                 # Native turn preconditions arbitrate a busy/idle race.
                 if any(word in str(error).lower() for word in ("no active turn", "expectedturnid", "expected turn", "already has an active", "turn is not active")):
+                    if result.get("kind") == "project_handoff":
+                        raise SwarmError("native_turn_active", "The host rejected this follow-up because the thread is busy") from error
                     continue
+                if result.get("kind") == "project_handoff":
+                    raise SwarmError("native_message_rejected", "The original host rejected this follow-up") from error
                 raise
 
 

@@ -95,7 +95,11 @@ class ACP:
         self.n.request(method, params, self.started)
 
     def started(self, result):
-        self.n.session(result.get("sessionId") or self.n.task.get("native_session_id"))
+        requested = self.n.task.get("native_session_id")
+        returned = result.get("sessionId")
+        if self.n.task["provider"] == "dsh" and requested and returned and requested != returned:
+            raise SwarmError("native_session_mismatch", "DSH resumed a different session from the selected conversation")
+        self.n.session(returned or requested)
         if not self.n.output.session_id:
             raise SwarmError("native_protocol_error", "ACP server returned no native session ID")
         self.n.output.content = ""  # session/load may replay the old transcript.

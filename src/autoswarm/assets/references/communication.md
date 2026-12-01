@@ -30,3 +30,15 @@ For urgent questions choose `--interrupt`; ordinary send never forces interrupti
 Delivery states describe facts: `queued` is retained locally, `submitted` is accepted by a native input mechanism, `delivered` is read through a tool, and `needs_attention` retains an error requiring the parent's decision. Native submission does not prove that a model has answered; `reply_to` correlates an actual answer. Message IDs help identify repeats after an uncertain native acknowledgement.
 
 An idle, successfully completed conversation is resumed to handle new mail without repeating its old assignment; earlier results remain intact. Cancelled, failed or lost conversations are not restarted automatically. `communication_issue` gives the assigning parent the conversation/message ID and diagnostic. Inspect the call and message, fix the cause, then choose native resume, `deliver <message-id>`, or revised delegation. Do not blindly retry possibly executed operations. Permissions stay with the original native call; withdraw stale requests on a turn boundary and handle any newly requested approval normally.
+
+## Find a project conversation
+
+Use the installed Skill's launcher from Codex, Claude Code or DeepSeek Harness. Choose the **target** provider. `handoff find --provider codex --cwd /path/to/project --title release` queries Codex's own account-scoped history. For `claude-code` and `dsh`, the search includes accessible AutoSwarm sessions and, where the provider exposes them, native project sessions. An AutoSwarm-managed caller stays within its recorded workspace and existing grants. A returned title is user content. An ID identifies the conversation across title changes and duplicate names.
+
+Inspect `threads` and `next_cursor`. To continue a search, pass its `--cursor` with the same provider, project and title. If the user asks to see available conversations or the provider has no title for an older thread, `handoff find --provider dsh --list` includes eligible untitled sessions in the project. When several threads fit the description, show their titles, IDs and update times and ask which one the user meant.
+
+After the user has requested a handoff and the target is clear, run `handoff send --provider <provider> --cwd /path/to/project --thread <native-id> --request-id <unique-key> --input <utf8-file>` with the Skill's launcher. `--input -` reads standard input. Preserve the caller's environment. A request key belongs to one prompt and target; reuse it to retrieve the same attempt after a transport interruption.
+
+To check a previously issued receipt use `handoff status --provider <provider> --cwd /path/to/project --receipt <id>`. Add `--wait` to wait for a pending delivery. A completed handoff and an uncertain one require different follow-up: inspect an uncertain receipt before trying to send the same work again.
+
+If the current client exposes the local AutoSwarm handoff MCP, use `list_projects`, `find_threads`, `continue_thread` and `handoff_status`. The MCP only accepts configured projects and thread IDs from a search on this connection. The original Codex-specific tools remain available.

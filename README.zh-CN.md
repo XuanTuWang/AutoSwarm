@@ -83,6 +83,8 @@ https://github.com/user-attachments/assets/89a077a9-168e-441f-8aac-48de321aa968
 
 <p align="center"><img src="docs/assets/desk/desk-zh.png" width="880" alt="AutoSwarm Desk 应用界面"></p>
 
+本开发分支可按项目查找 Codex、Claude Code 或 DSH 对话，把后续工作发给选定的原生会话。可以从有 AutoSwarm Skill 的本地 Agent、终端或已接入 MCP 的 Claude 发起。[接入方式、会话范围和回执说明](docs/claude-handoff.md#中文使用说明)
+
 ## 📰 News
 
 - **AutoSwarm Desk macOS 版发布**：同一个应用，支持 Apple 芯片和 Intel 芯片的 Mac，自带 Python。[Apple 芯片版](https://github.com/HKUDS/AutoSwarm/releases/latest/download/AutoSwarm-Desk-mac-arm64.dmg) · [Intel 版](https://github.com/HKUDS/AutoSwarm/releases/latest/download/AutoSwarm-Desk-mac-x64.dmg) · [使用说明](desktop/README.zh-CN.md)

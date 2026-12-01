@@ -132,6 +132,11 @@ class Native:
             if failure:
                 failure(error)
                 return
+            if (self.task["provider"] == "dsh" and self.task.get("native_session_id") and
+                    callback == self.adapter.started and error.get("code") == -32603):
+                # This reply rejects session/resume (or session/load), before ACP can send a prompt.
+                # An identical error on session/prompt has no such non-delivery guarantee.
+                raise SwarmError("native_resume_rejected_before_prompt", "DSH rejected session resume before the prompt (-32603)")
             if "already has an active writer" in str(error.get("message", "")):
                 # Codex lets one process write a thread: the Codex app, an editor extension or a Codex
                 # left from an earlier turn has it open. Waiting does not help; closing it there does.
@@ -143,7 +148,7 @@ class Native:
         callback(event.get("result", {}))
 
     def initial_prompt(self):
-        from .messages import context, envelope, pending, receipt
+        from .messages import context, envelope, for_native, pending, receipt
         text = self.task["prompt"]
         if self.task.get("communication") and not self.task.get("message_only"):
             text += context(self.task)
@@ -162,7 +167,10 @@ class Native:
                 text = f"Use your {skill['name']} skill for this task; its instructions are in {skill['path']}.\n\n" + text
         from .attachments import note
         if self.task.get("message_only"):
-            values = pending(self.broker.records, self.task["agent_id"])
+            pending_values = pending(self.broker.records, self.task["agent_id"])
+            values = for_native(self.broker.records, self.task, self.output.session_id, pending_values)
+            if pending_values and not values:
+                raise SwarmError("session_unavailable", "No messages are addressed to this native session")
             self.initial_messages = values
             text += envelope(self.task, values)
             self.next_attachments = [item for value in values for item in value.get("attachments", [])]
@@ -201,6 +209,7 @@ class Native:
             local_images = [{"type": "localImage", "path": item["path"]} for item in images]
             def accepted(value):
                 self.turn_id = value["turn"]["id"]
+                self.progress(self.phase, native_turn_id=self.turn_id)
                 if codex_mail:
                     from .messages import receipt
                     for message in codex_mail:

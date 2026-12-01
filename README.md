@@ -102,6 +102,8 @@ The main host needs Skill support and local command execution. Collaborators nee
 
 <p align="center"><img src="docs/assets/desk/desk-en.png" width="880" alt="AutoSwarm Desk app"></p>
 
+The experimental development build can find a project's Codex, Claude Code or DSH conversations and send a follow-up to the selected native ID. Use it from a local AutoSwarm Skill or terminal, or from Claude through MCP. [Setup, supported sessions and delivery receipts](docs/claude-handoff.md)
+
 ## 🚀 Easy to use
 
 One Lightweight Plug-in. Any Agent as Your Entry Point. All Your Agent at Work.
