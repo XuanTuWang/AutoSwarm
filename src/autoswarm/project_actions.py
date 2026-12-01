@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import engine, handoff, hosts, messages, platform, project_consent
-from .providers import canonical, command_for
+from .providers import BINARIES, canonical, command_for
 from .records import SwarmError, read_json, write_json
 
 
@@ -66,8 +66,8 @@ def _check_name(name):
 
 
 def create_project(records, parent, name, *, request_id, provider=None):
-    if provider not in (None, "codex"):
-        raise SwarmError("invalid_provider", "Only Codex exposes native project registration")
+    if provider is not None:
+        provider = _provider(provider)
     _check_name(name)
     if not isinstance(parent, (str, Path)) or not Path(parent).is_absolute():
         raise SwarmError("invalid_workspace", "Select an absolute parent directory for the new project")
@@ -109,9 +109,9 @@ def create_project(records, parent, name, *, request_id, provider=None):
                 _verify(records, parent, scope, identity, sender)
                 if target.is_symlink() or _directory_id(target) != (made.st_dev, made.st_ino):
                     raise SwarmError("project_changed", "The created directory changed before it could be verified")
-                old = {"fingerprint": fingerprint, "state": "registering" if provider else "created",
+                old = {"fingerprint": fingerprint, "state": "registering" if provider == "codex" else "created",
                        "identity": [made.st_dev, made.st_ino]}
-                if provider:
+                if provider == "codex":
                     old["native_key"] = str(uuid.uuid4())
                 write_json(path, old)
             finally:
@@ -126,15 +126,17 @@ def create_project(records, parent, name, *, request_id, provider=None):
             old.update(project_id=project_id, state="created")
             write_json(path, old)
     result = {"request_id": request_id, "workspace": str(target), "state": "created"}
-    if provider:
+    if provider == "codex":
         result["project_id"] = old["project_id"]
+    elif provider:
+        result["project_type"] = "directory"
     return result
 
 
 def _provider(name):
     provider = canonical(name) if isinstance(name, str) else None
-    if provider not in {"codex", "claude-code", "dsh"}:
-        raise SwarmError("invalid_provider", "Select Codex, Claude Code or DSH")
+    if provider not in BINARIES:
+        raise SwarmError("invalid_provider", "Select a registered conversation provider")
     return provider
 
 

@@ -97,8 +97,8 @@ class ACP:
     def started(self, result):
         requested = self.n.task.get("native_session_id")
         returned = result.get("sessionId")
-        if self.n.task["provider"] == "dsh" and requested and returned and requested != returned:
-            raise SwarmError("native_session_mismatch", "DSH resumed a different session from the selected conversation")
+        if requested and returned is not None and requested != returned:
+            raise SwarmError("native_session_mismatch", "The ACP agent resumed a different session from the selected conversation")
         self.n.session(returned or requested)
         if not self.n.output.session_id:
             raise SwarmError("native_protocol_error", "ACP server returned no native session ID")

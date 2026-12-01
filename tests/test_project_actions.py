@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from autoswarm import engine, messages, project_actions as actions
+from autoswarm.providers import BINARIES
 from autoswarm.records import Records, SwarmError, read_json, write_json
 
 
@@ -27,8 +28,9 @@ class ProjectActionTests(unittest.TestCase):
         self.confirm = self.enter_patch(patch.object(actions.project_consent, "confirm"))
         fixture = Path(__file__).parent.resolve() / "fixtures/provider.py"
         write_json(self.records.home / "config.json", {"providers": {
-            name: {"command": [sys.executable, str(fixture), name]}
-            for name in ("codex", "claude-code", "dsh")
+            name: {"command": [sys.executable, str(fixture), name],
+                   **({"python": [sys.executable, str(fixture), name]} if name in {"nanobot", "jiuwen"} else {})}
+            for name in BINARIES
         }})
 
     def enter_patch(self, context):
@@ -160,7 +162,7 @@ class ProjectActionTests(unittest.TestCase):
         self.confirm.assert_not_called()
 
     def test_each_native_protocol_creates_one_fresh_call_and_reports_its_native_id(self):
-        for provider in ("codex", "claude-code", "dsh"):
+        for provider in BINARIES:
             with self.subTest(provider=provider):
                 request = "request-" + provider
                 with ThreadPoolExecutor(2) as pool:
@@ -194,7 +196,7 @@ class ProjectActionTests(unittest.TestCase):
                     with self.assertRaises(SwarmError) as caught:
                         actions.thread_status(self.records, self.workspace, provider, request)
                 self.assertEqual(caught.exception.code, "project_request_not_found")
-        self.assertEqual(len(list(self.records.calls())), 3)
+        self.assertEqual(len(list(self.records.calls())), len(BINARIES))
 
     def codex_trace(self, *args):
         path = self.records.home / "config.json"

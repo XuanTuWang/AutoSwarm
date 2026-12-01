@@ -169,7 +169,10 @@ def confirm(
     if "\0" in details:
         raise SwarmError("consent_unavailable", "The approval dialog cannot display a message containing a null character.")
     try:
-        decision = _decision(_ACTIONS[action], details)
+        heading = _ACTIONS[action]
+        if action == "create_project" and provider and provider != "codex":
+            heading = "Create this local project folder?"
+        decision = _decision(heading, details)
     except subprocess.TimeoutExpired:
         raise SwarmError("consent_denied", "The approval request expired.") from None
     except (OSError, UnicodeError):

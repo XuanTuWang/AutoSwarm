@@ -46,7 +46,7 @@ For example, ask “Find my Website project in Codex and continue its Navigation
 
 Each browse, search, creation or follow-up requests approval on the user's desktop. The dialog includes the operation, target and full outbound message when applicable. The first turn requires separate approval from creating the project. Identical creation retries return the original receipt. If native registration fails after creating the folder, retry the same creation key. A headless host without a supported confirmation UI cannot authorize a new action. Creating a local directory requires directory-relative creation on the host OS, currently supported on macOS and Linux. On Windows, select an existing project directory.
 
-On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop app and the local Claude Code runtime managed by Claude Desktop. Explicit provider configuration takes priority. Claude Desktop Chat can act as the sending client through this connector. The Claude target is **Claude Code** with local project sessions. Ordinary Claude Chat conversations and cloud Projects use a separate product history.
+On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop app and the local Claude Code runtime managed by Claude Desktop. By default a working command on PATH takes priority. To consistently use the supported macOS desktop runtime when a separate CLI is installed, set `"runtime": "desktop"` in that provider's AutoSwarm configuration and omit `command`. This choice fails if the requested desktop runtime is absent. Choose an explicit `command` instead when pinning your own executable. Claude Desktop Chat can act as the sending client through this connector. The Claude target is **Claude Code** with local project sessions. Ordinary Claude Chat conversations and cloud Projects use a separate product history.
 
 ## MCP tools
 
@@ -56,11 +56,13 @@ On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop ap
 | `create_project` | `parent, name, request_id, provider?` | Create one directory under a configured root. Use `codex` to also register it in Codex. |
 | `create_thread` | `provider, project, project_id?, prompt, title?, request_id` | Start a new conversation and send its first message. |
 | `new_thread_status` | `provider, project, request_id` | Read the original creation receipt and native thread ID. |
-| `find_threads` | `provider, project, project_id?, title?, cursor?` | Search eligible conversations in the selected provider. Omit the title to include untitled sessions. |
+| `find_threads` | `provider, project, project_id?, title?, cursor?` | Search eligible conversations in the selected provider. Omit the title to include untitled sessions. A read-only native match has `can_continue: false`. |
 | `continue_thread` | `provider, project, project_id?, thread_id, prompt, request_id` | Continue the exact native ID returned by this connection’s search for that project and provider. |
 | `handoff_status` | `receipt_id, project?, provider?` | On the original connection, pass the receipt ID alone. After reconnecting, also supply the original project and target provider. The issuing identity and project permissions are checked again. |
 | `find_codex_threads` | `project, title, cursor?` | Search Codex by title using the original Codex-specific interface. |
 | `continue_codex_thread` | `project, thread_id?, prompt, request_id` | Continue a Codex search result. The ID may be omitted only after a complete, nonempty title search with exactly one match. |
+
+All registered providers accept workspace-folder selection and creation, fresh conversations, and handoffs to eligible AutoSwarm-managed sessions. Only Codex supports registration in a native project catalogue through this connector. For desktop runtime discovery, existing session coverage and platform-specific verification, see [desktop agents](desktop-agents.md).
 
 ## What each provider can find
 
@@ -69,6 +71,8 @@ On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop ap
 | Codex | The native, account-scoped project history requires Codex 0.168.0 or later. Search by title or list the project’s eligible threads. A retained owner and a managed caller’s grants constrain access. |
 | Claude Code | Search eligible AutoSwarm conversations by their managed title or name. For native conversations, the local CLI can list agent sessions. Installing the optional `claude-agent-sdk` package in the handoff server’s Python environment adds project history through `list_sessions`. Native entries without an explicit title or CLI name appear untitled. The adapter checks the native process list before resuming an unmanaged conversation. If the original terminal still owns the session, even while idle, the request waits in the background for that terminal to release it. |
 | DSH | Search managed titles and eligible native root sessions exposed by the installed DSH ACP server’s `session/list` for this directory. Some versions return just the session ID and directory. Use `--list` or omit the MCP title and select the exact ID. A managed runner can take a follow-up after its current turn. For an unmanaged session, the queue can retry a qualifying ACP rejection during resume, before any prompt was sent. An error after prompt submission does not trigger another send. |
+
+For other ACP agents, AutoSwarm checks for `session/list` and filters every returned directory. External conversations without a supported writer handoff are listed as read-only. If the provider has no supported listing interface, `history_coverage: managed_only` describes a search of authorized AutoSwarm records. A failed native query may return existing managed results with `history_coverage: native_history_unavailable`. A new project folder does not imply that an app has registered a sidebar item.
 
 The search returns metadata. It does not use the first prompt or conversation transcript to invent a missing title. [Claude Agent SDK session browser](https://platform.claude.com/cookbook/claude-agent-sdk-05-building-a-session-browser) · [DSH ACP listing and resume](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md)
 
@@ -99,6 +103,7 @@ npx @modelcontextprotocol/inspector --cli /absolute/path/to/venv/bin/python -m a
 - **已有 AutoSwarm Skill 的 Codex、Claude Code 或 DSH** 可直接使用上方命令行示例。`--provider` 选接收方。在同一个项目、同一个提供方内先找，再按原生 ID 发。尚无标题的 DSH 会话可用 `--list` 列出。受 AutoSwarm 管理的 Agent 只能访问其项目内有权联系的会话。
 - **Claude Desktop 普通聊天**按上方 JSON 将一个条目加入已有的 `mcpServers`，保留个人设置和其他连接，完全退出后重开，从 **+ → Connectors** 查看。独立 Claude Code CLI 可使用上方项目私有的 `--scope local` 命令。桌面 Code 标签页可用 Desktop 配置。Cowork 需选在本机运行的会话。安装本分支本身不会修改个人 Claude 全局配置。
 - **MCP 项目授权**由启动参数 `--project` 指定。每个参数对应一个已有目录，重名项目传绝对路径。在 Claude 中依次使用 `list_projects`、`find_threads`、`continue_thread`、`handoff_status`。通用发送工具始终需要选中的 ID。两个原有 Codex 专用工具仍可用。
+- **其他提供方**也可以在指定项目目录新建、查找和接续受管会话。对于桌面里原有的聊天，可见范围取决于提供方公开的接口。结果中的 `can_continue: false` 表示可在原应用中继续。
 - **选择会话**时，Claude Code 可利用本地 CLI 和可选 SDK 获取名称。DSH 的原生列表可能只有目录和 ID。名称缺失时列出项目的可选会话，按 ID 选择。未托管的 Claude Code 会话仍被原终端占用时，请求会在后台等到原终端释放。DSH 只有在恢复阶段明确拒绝、且尚未提交消息时，才会有限次重试。发送后结果不明时会停下。
 - **查看结果**时，`queued` 表示已保存在本机等候，`pending` 表示正在尝试，`submitted` 表示原生宿主已经接受，`completed` 表示本轮已经完成。需要延迟投递的原生会话可以在发送端关闭后继续等待，超过 24 小时仍未发出会显示 `expired`。DSH 在恢复阶段连续八次收到符合条件的拒绝后会提前结束，并显示 `not_sent`。这个错误只能说明消息尚未发出，无法确定是哪个进程占用。`not_sent` 表示确认没有发出。`unknown` 表示投递结果不确定，应先看原回执和目标对话。技术重试保留同一个 `request_id`。在原 MCP 连接中用回执编号即可查看。重新连接后，将同一个 `receipt_id` 连同原 `project`、`provider` 交给 `handoff_status`，服务会核对原发送身份和项目权限。命令行也可以按同一身份、目录和提供方查回执。
 

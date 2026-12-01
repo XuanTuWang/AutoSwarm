@@ -132,6 +132,10 @@ class Native:
             if failure:
                 failure(error)
                 return
+            if self.task["provider"] == "cursor" and error.get("code") == -32000:
+                # Cursor already consumes cached credentials at startup. Its advertised
+                # cursor_login method can open a browser when no credentials are available.
+                raise SwarmError("native_auth_required", "Sign in to Cursor separately, then retry")
             if (self.task["provider"] == "dsh" and self.task.get("native_session_id") and
                     callback == self.adapter.started and error.get("code") == -32603):
                 # This reply rejects session/resume (or session/load), before ACP can send a prompt.
@@ -589,7 +593,9 @@ class Native:
                 body = {"title": self.task.get("native_options", {}).get("title", "AutoSwarm child")}
                 session = self.http("POST", "/session", body)["id"]
             else:
-                self.http("GET", "/session/" + urllib.parse.quote(session, safe=""))
+                selected = self.http("GET", "/session/" + urllib.parse.quote(session, safe=""))
+                if not isinstance(selected, dict) or selected.get("id") != session:
+                    raise SwarmError("native_session_mismatch", "OpenCode returned a different session from the selected conversation")
             self.session(session)
             from .selection import validate_opencode_effort
             validate_opencode_effort(self)

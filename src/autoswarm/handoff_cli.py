@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from . import project_actions, project_catalog, project_consent
+from .providers import BINARIES
 from .records import SwarmError
 
 
@@ -29,12 +30,12 @@ def register(commands):
     projects = operations.add_parser("projects", help="Find direct project folders in one selected parent")
     projects.add_argument("--root", required=True, help="Absolute parent directory to browse")
     projects.add_argument("--name", default="", help="Literal substring of the project folder name")
-    projects.add_argument("--provider", choices=("codex",), help="Search the native Codex project registry by display name")
+    projects.add_argument("--provider", choices=tuple(BINARIES), help="List native Codex projects or local workspace folders for other providers")
     create = operations.add_parser("new-project", help="Create one local project directory after user approval")
     create.add_argument("--parent", required=True, help="Existing absolute parent directory")
     create.add_argument("--name", required=True, help="New directory name")
     create.add_argument("--request-id", required=True)
-    create.add_argument("--provider", choices=("codex",), help="Also register this directory as a native Codex project")
+    create.add_argument("--provider", choices=tuple(BINARIES), help="Create a workspace folder. Codex also registers it as a native project")
     fresh = operations.add_parser("new-thread", help="Start a conversation with a first message after user approval")
     fresh.add_argument("--request-id", required=True)
     fresh.add_argument("--input", required=True, help="UTF-8 prompt file, or '-' for stdin")
@@ -45,7 +46,7 @@ def register(commands):
     for item in (find, send, fresh):
         item.add_argument("--project-id", help="Exact native Codex project ID from the project listing")
     for item in (find, send, status, fresh, progress):
-        item.add_argument("--provider", required=True, choices=("codex", "claude-code", "dsh"))
+        item.add_argument("--provider", required=True, choices=tuple(BINARIES))
         item.add_argument("--cwd", help="Exact project directory; defaults to the caller's project")
 
 
@@ -87,10 +88,13 @@ def dispatch(args, records):
         if not root.is_absolute():
             raise SwarmError("invalid_input", "Supply an absolute project root")
         matches = project_catalog.browse(records, [], [root], args.name, provider=args.provider)
-        if args.provider:
+        if args.provider == "codex":
             from . import codex_projects
             return {"projects": codex_projects.list_projects(records, matches, args.name)}
-        return {"projects": project_catalog.rows(matches)}
+        result = {"projects": project_catalog.rows(matches)}
+        if args.provider:
+            result["project_type"] = "directory"
+        return result
     if args.handoff_command == "new-project":
         return project_actions.create_project(records, args.parent, args.name, request_id=args.request_id, provider=args.provider)
     workspace = _workspace(records, args.cwd)

@@ -94,6 +94,38 @@ class ProjectEntryTests(unittest.TestCase):
             sender.assert_called_once_with(self.records, str(self.site), "a", "follow", request_id="r",
                                            user_approved=True, project_id="one")
 
+    @unittest.skipUnless(os.mkdir in os.supports_dir_fd, "Requires directory-relative creation")
+    def test_named_desktop_providers_use_directory_projects_with_separate_consent(self):
+        with patch.object(codex_projects, "register") as register:
+            rows = self.command("projects", "--provider", "cursor", "--name", "Web", "--root", self.root)
+            self.assertEqual(rows, {"projects": [{"name": "Website", "path": str(self.site)}], "project_type": "directory"})
+            args = {"provider": "hermes", "name": "layouts", "parent": str(self.root), "request_id": "project"}
+            self.consent.side_effect = SwarmError("consent_denied", "denied")
+            with self.assertRaises(SwarmError):
+                self.client.call("create_project", args)
+            self.assertFalse((self.root / "layouts").exists())
+            self.consent.side_effect = None
+            created = self.client.call("create_project", args)
+            self.assertEqual(created["project_type"], "directory")
+            self.assertEqual(self.client.project("layouts"), created["workspace"])
+            register.assert_not_called()
+        self.consent.assert_called_with("create_project", project=str(self.root / "layouts"), parent=str(self.root), provider="hermes")
+
+    def test_mcp_projects_read_only_external_rows_and_stops_before_sending(self):
+        self.client.call("list_projects", {"provider": "cursor"})
+        selection = {"project": str(self.site), "provider": "cursor"}
+        outside = {"id": "external", "title": "old", "workspace": str(self.site), "updated_at": 1, "can_continue": False}
+        page = {"threads": [{**outside, "preview": "private"}], "next_cursor": None, "history_coverage": "managed_and_native"}
+        with patch.object(mcp.managed_handoff, "find", return_value=page):
+            result = self.client.call("find_threads", selection)
+        self.assertEqual(result, {**page, "threads": [outside]})
+        self.consent.reset_mock()
+        with patch.object(mcp.managed_handoff, "send") as send, self.assertRaises(SwarmError) as caught:
+            self.client.call("continue_thread", {**selection, "thread_id": "external", "prompt": "review", "request_id": "follow"})
+        self.assertEqual(caught.exception.code, "native_thread_read_only")
+        self.consent.assert_not_called()
+        send.assert_not_called()
+
     def test_native_project_filter_paginates_and_hides_other_roots_and_metadata(self):
         pages = [{"data": [{"id": "p", "name": "Design", "metadata": {"secret": "redacted"},
                              "roots": [{"path": str(self.site)}, {"path": str(self.directory)}]}], "nextCursor": "next"},

@@ -135,6 +135,8 @@ def _rpc(lines, request_id, method, params, *, reply_to_requests=False):
     value = lines.wait(lambda v: v.get("id") == request_id and "method" not in v, on_other=other)
     if "error" in value:
         error = value["error"] if isinstance(value["error"], dict) else {"message": str(value["error"])}
+        if reply_to_requests and error.get("code") == -32000:  # ACP Authentication required
+            raise SwarmError("native_auth_required", "Sign in to the selected agent, then retry")
         code = "native_auth_required" if "auth" in str(error.get("message", "")).lower() else "catalog_unavailable"
         raise SwarmError(code, f"{method}: {error.get('message', error)}")
     return value.get("result") or {}

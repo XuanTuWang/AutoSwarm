@@ -108,17 +108,27 @@ def versioned(binary: str, home: Path) -> list[str] | None:
 
 def command_for(name: str, config: dict) -> list[str]:
     name = canonical(name)
-    explicit = "command" in config.get("providers", {}).get(name, {})
-    configured = config.get("providers", {}).get(name, {}).get("command", [BINARIES[name]])
+    settings = config.get("providers", {}).get(name, {})
+    explicit = "command" in settings
+    runtime = settings.get("runtime", "auto")
+    if runtime not in ("auto", "desktop") or (runtime == "desktop" and explicit):
+        raise SwarmError("invalid_config", "Choose runtime auto, a custom command, or runtime desktop without a command override")
+    configured = settings.get("command", [BINARIES[name]])
     if not isinstance(configured, list) or not configured or not all(isinstance(x, str) for x in configured):
         raise SwarmError("invalid_config", "Provider command must be an argv array")
+    desktop = None
+    if not explicit and sys.platform == "darwin":
+        from .macos_runtimes import desktop_runtime
+        desktop = desktop_runtime(configured[0], Path.home())
+    if runtime == "desktop":
+        if not desktop:
+            raise SwarmError("provider_unavailable", f"No supported desktop runtime was found for {name}")
+        return desktop
     found = shutil.which(configured[0])
     prefix = [found] if found else None if explicit else installed(configured[0])
-    if not explicit and sys.platform == "darwin" and name in {"codex", "claude-code"}:
-        from .macos_runtimes import desktop_runtime, prefer_working_command
-        desktop = desktop_runtime(configured[0], Path.home())
-        if desktop:
-            prefix = prefer_working_command(configured[0], prefix, desktop)
+    if desktop:
+        from .macos_runtimes import prefer_working_command
+        prefix = prefer_working_command(configured[0], prefix, desktop)
     if not prefix:
         hint = (" JiuwenSwarm's desktop app does not include this command line; `uv tool install workswarm` adds it and uses the same"
                 " ~/.jiuwenswarm settings and models." if name == "jiuwen" else "")
@@ -215,7 +225,7 @@ def invocation(task: dict, config: dict) -> list[str]:
     if name == "opencode":
         task["native_transport"] = opencode_transport(command, config)
         if task["native_transport"] == "acp":
-            if any(key in options for key in ("agent", "title")):
+            if not task.get("project_history") and any(key in options for key in ("agent", "title")):
                 raise SwarmError("unsupported_native_option", "OpenCode ACP does not accept --agent/--title through the legacy HTTP options")
             # Model/effort are configured through the advertised ACP controls.
             if options.get("variant") and not task.get("effort"):

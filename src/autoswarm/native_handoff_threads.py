@@ -2,13 +2,25 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from . import __version__, engine, hosts
 from .models import _Lines, _rpc
-from .providers import command_for, invocation
+from .providers import ACP_PROVIDERS, command_for, invocation, opencode_environment
 from .records import SwarmError
+
+
+# The two AutoSwarm-owned bridges implement load but have no project history list.
+ACP_HISTORY_PROVIDERS = (ACP_PROVIDERS - {"nanobot", "jiuwen"}) | {"opencode"}
+NATIVE_HISTORY_PROVIDERS = ACP_HISTORY_PROVIDERS | {"claude-code"}
+# Only expose external ACP titles known to come from a session name. For example,
+# Hermes and Kimi can return the first user message here when no name was set.
+ACP_NAMED_HISTORY = {"cursor", "dsh", "opencode"}
+# Only these adapters can check or honor another native client's writer ownership.
+NATIVE_CONTINUATION_PROVIDERS = {"claude-code", "dsh"}
 
 
 def _same_cwd(value, workspace):
@@ -21,27 +33,56 @@ def _same_cwd(value, workspace):
 
 
 def _row(session, title, updated, workspace):
-    return {"id": session, "title": title if isinstance(title, str) else "",
-            "workspace": workspace, "updated_at": updated}
+    if isinstance(updated, str):
+        try:
+            datetime.fromisoformat(updated.removesuffix("Z"))
+        except ValueError:
+            updated = None
+    elif type(updated) not in (int, float):
+        updated = None
+    return {"id": session, "title": title if isinstance(title, str) else "", "workspace": workspace, "updated_at": updated}
 
 
-def _dsh(records, workspace, cursor):
-    command = invocation({"provider": "dsh", "workspace": workspace, "prompt": ""}, records.config())
-    with _Lines(command, cwd=workspace, timeout=25) as peer:
+def _acp(records, workspace, cursor, provider):
+    from .acp import KEEPALIVE, KEEPALIVE_LINE
+    config = records.config()
+    if provider == "opencode":
+        # Both OpenCode generations expose the metadata-only ACP list. V1 can still
+        # use its configured HTTP transport for work. Do not start a second HTTP server here.
+        settings = config.get("providers", {})
+        config = {**config, "providers": {**settings, provider: {**settings.get(provider, {}), "transport": "acp"}}}
+    task = {"provider": provider, "workspace": workspace, "prompt": "", "project_history": True}
+    command = invocation(task, config)
+    keepalive = {"jsonrpc": "2.0", **KEEPALIVE_LINE} if provider in KEEPALIVE else None
+    with _Lines(command, cwd=workspace, timeout=25, env=opencode_environment(task, dict(os.environ)),
+                keepalive=keepalive) as peer:
         init = _rpc(peer, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {},
                     "clientInfo": {"name": "autoswarm", "version": __version__}}, reply_to_requests=True)
-        capabilities = init.get("agentCapabilities", {}).get("sessionCapabilities", {})
-        if init.get("protocolVersion") != 1 or "list" not in capabilities:
-            raise SwarmError("native_history_unsupported", "This DSH does not advertise ACP session/list")
+        agent = init.get("agentCapabilities") if isinstance(init, dict) else None
+        capabilities = agent.get("sessionCapabilities") if isinstance(agent, dict) else None
+        if (not isinstance(capabilities, dict) or not isinstance(capabilities.get("list"), dict)
+                or init.get("protocolVersion") != 1):
+            raise SwarmError("native_history_unsupported", "The agent does not advertise ACP session/list")
         params = {"cwd": workspace}
         if cursor is not None:
             params["cursor"] = cursor
+        # Some providers advertise an interactive login even when credentials already work.
+        # Only query the existing identity. Let the user resolve an authentication error.
         page = _rpc(peer, 2, "session/list", params, reply_to_requests=True)
-    rows = [_row(s["sessionId"], s.get("title"), s.get("updatedAt"), workspace)
-            for s in page.get("sessions", []) if isinstance(s, dict) and isinstance(s.get("sessionId"), str)
-            and s["sessionId"] and _same_cwd(s.get("cwd"), workspace)]
+    if not isinstance(page, dict) or not isinstance(page.get("sessions"), list):
+        raise SwarmError("invalid_thread_list", "The agent returned an invalid project session list")
+    rows = []
+    for session in page["sessions"]:
+        if not isinstance(session, dict) or not _same_cwd(session.get("cwd"), workspace):
+            continue
+        metadata = session.get("_meta") or {}
+        if provider == "opencode" and isinstance(metadata, dict) and "opencode/child-session" in metadata:
+            continue
+        sid = session.get("sessionId")
+        if isinstance(sid, str) and sid.strip():
+            native_title = session.get("title") if provider in ACP_NAMED_HISTORY else None
+            rows.append(_row(sid, native_title, session.get("updatedAt"), workspace))
     return rows, page.get("nextCursor")
-
 
 def _claude_agents(records, workspace):
     command = command_for("claude-code", records.config())
@@ -87,16 +128,20 @@ def _claude(records, workspace, cursor):
 
 def find(records, workspace, title="", cursor=None, *, provider):
     try:
-        if provider == "dsh":
-            rows, following = _dsh(records, workspace, cursor)
+        if provider in ACP_HISTORY_PROVIDERS:
+            rows, following = _acp(records, workspace, cursor, provider)
         elif provider == "claude-code":
             rows, following = _claude(records, workspace, cursor)
         else:
-            raise SwarmError("invalid_provider", "Select Claude Code or DSH")
+            raise SwarmError("native_history_unsupported", "This agent does not expose a supported project session list")
     except SwarmError as error:
+        if error.code == "native_auth_required":
+            raise SwarmError("native_auth_required", "Sign in to the selected agent to search its conversations") from error
         if error.code != "catalog_unavailable":
             raise
         raise SwarmError("native_history_unavailable", "The agent did not return its project sessions") from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SwarmError("native_history_unavailable", "The agent could not list this project's sessions") from error
     if following is not None and (not isinstance(following, str) or not following or following == cursor):
         raise SwarmError("invalid_thread_list", "Invalid native session list cursor")
     return {"threads": [row for row in rows if title.casefold() in row["title"].casefold()], "next_cursor": following}
@@ -116,6 +161,8 @@ def require_thread(records, workspace, thread_id, *, provider):
 
 
 def dispatch(records, workspace, thread_id, prompt, *, provider, source, receipt_id, agent_id=None):
+    if provider not in NATIVE_CONTINUATION_PROVIDERS:
+        raise SwarmError("native_history_unsupported", "This agent cannot verify writer ownership for external conversations")
     if provider == "claude-code":
         # Claude documents transcript loss when two independent terminals resume one session.
         # A running foreground process (even one marked idle) still owns its terminal.

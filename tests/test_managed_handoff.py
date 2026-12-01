@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import autoswarm
 from autoswarm import engine, managed_handoff as handoff, messages
+from autoswarm.providers import BINARIES
 from autoswarm.records import Records, SwarmError, read_json, write_json
 
 FIXTURE = Path(__file__).parent / "fixtures" / "provider.py"
@@ -35,8 +36,9 @@ class ManagedHandoffTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.trace = self.root / "wire.jsonl"
         write_json(self.records.home / "config.json", {"providers": {provider: {
-            "command": [sys.executable, str(FIXTURE.resolve()), provider, "--selection-trace=" + str(self.trace)]
-        } for provider in ("claude-code", "dsh")}})
+            "command": [sys.executable, str(FIXTURE.resolve()), provider, "--selection-trace=" + str(self.trace)],
+            **({"python": [sys.executable, str(FIXTURE.resolve()), provider]} if provider in {"nanobot", "jiuwen"} else {})
+        } for provider in BINARIES}})
 
     def write_target(self, provider, native, title, owner, *, project=None, agent_id=None, peers=None):
         agent_id = agent_id or "call_" + uuid.uuid4().hex
@@ -182,6 +184,45 @@ class ManagedHandoffTests(unittest.TestCase):
         with self.assertRaises(SwarmError):
             self.state("claude-code", first)
         self.until(lambda: messages.agent(self.records, first["agent_id"]).get("idle"))
+
+    def test_added_providers_continue_only_the_selected_managed_conversation_once(self):
+        for provider in sorted(handoff.PROVIDERS - {"dsh", "claude-code"}):
+            with self.subTest(provider=provider):
+                session = "fixture-session"
+                target = self.write_target(provider, session, "Layout", self.sender)
+                rows = self.find(provider, "Layout")["threads"]
+                self.assertEqual([(row["id"], row["agent_id"]) for row in rows], [(session, target)])
+                first = self.send(provider, native=session)
+                self.assertEqual(self.send(provider, native=session)["message_id"], first["message_id"])
+                self.until(lambda: self.state(provider, first) == "completed")
+                result = messages.inspect(self.records, first["message_id"])
+                self.assertEqual(result["message"]["native_target"], {"provider": provider, "id": session})
+                self.until(lambda: messages.agent(self.records, target).get("idle"))
+
+    def test_external_gui_rows_are_read_only_and_never_start_a_second_writer(self):
+        with patch.dict(os.environ):
+            del os.environ["AUTOSWARM_CALL_ID"]
+            row = {"id": "desktop", "title": "old", "workspace": str(self.workspace), "updated_at": None}
+            with patch("autoswarm.native_handoff_threads.find", return_value={"threads": [row], "next_cursor": None}), \
+                    patch("autoswarm.native_handoff_threads.dispatch") as dispatch:
+                page = self.find("cursor", "old")
+                self.assertEqual(page["history_coverage"], "managed_and_native")
+                self.assertIs(page["threads"][0]["can_continue"], False)
+                with self.assertRaises(SwarmError) as caught:
+                    self.send("cursor", native="desktop")
+                self.assertEqual(caught.exception.code, "native_thread_read_only")
+                dispatch.assert_not_called()
+
+    def test_missing_native_list_is_distinct_from_an_empty_native_search(self):
+        with patch.dict(os.environ):
+            del os.environ["AUTOSWARM_CALL_ID"]
+            with patch("autoswarm.native_handoff_threads.find", side_effect=SwarmError("native_history_unsupported", "unsupported")):
+                page = self.find("copilot", "absent")
+                self.assertEqual(page, {"threads": [], "next_cursor": None, "history_coverage": "managed_only"})
+            with patch("autoswarm.native_handoff_threads.find", side_effect=SwarmError("native_history_unavailable", "unavailable")):
+                with self.assertRaises(SwarmError) as error:
+                    self.find("copilot", "absent")
+                self.assertEqual(error.exception.code, "native_history_unavailable")
 
     def test_busy_claude_waits_for_boundary_even_if_recipient_polls_messages(self):
         gate = self.root / "allow-turn"

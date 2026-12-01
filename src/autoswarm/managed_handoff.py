@@ -1,4 +1,4 @@
-"""Discover and continue an explicitly addressed Claude Code or DSH conversation."""
+"""Discover and continue an explicitly addressed provider conversation."""
 from __future__ import annotations
 
 import base64
@@ -10,9 +10,11 @@ import uuid
 from pathlib import Path
 
 from . import handoff, messages, platform
+from .native_handoff_threads import NATIVE_CONTINUATION_PROVIDERS, NATIVE_HISTORY_PROVIDERS
+from .providers import BINARIES
 from .records import SwarmError, read_json, write_json
 
-PROVIDERS = {"claude-code", "dsh"}
+PROVIDERS = BINARIES.keys() - {"codex"}
 PAGE_SIZE = 50
 # DSH reports a generic internal error for some concurrent resumes. It may also
 # have other causes, so only the explicit pre-prompt rejection has a retry budget.
@@ -21,7 +23,7 @@ MAX_RESUME_REJECTIONS = 8
 
 def _context(records, workspace, provider, *, create=True):
     if provider not in PROVIDERS:
-        raise SwarmError("invalid_provider", "Select Claude Code or DSH")
+        raise SwarmError("invalid_provider", "Select a registered conversation provider")
     scope = handoff._scope(workspace)
     source, _ = handoff._source(records, scope, create=create)
     return scope, source
@@ -87,7 +89,7 @@ def _position(cursor, scope, provider, title):
 def find(records, workspace, title="", cursor=None, *, provider):
     if not isinstance(title, str):
         raise SwarmError("invalid_input", "Provide a literal title substring")
-    scope, source = _context(records, workspace, provider)
+    scope, source = _context(records, workspace, provider, create=False)
     phase, position = _position(cursor, scope, provider, title)
     claimed, eligible = _bindings(records, scope, provider, source)
     found = []
@@ -97,17 +99,19 @@ def find(records, workspace, title="", cursor=None, *, provider):
         if len(matches) > PAGE_SIZE:
             return {"threads": found, "next_cursor": _encode(scope, provider, title, ["managed", found[-1]["id"]])}
         position = ""
-    if source.get("call_id"):
-        return {"threads": found, "next_cursor": None}
     from . import native_handoff_threads
+    if source.get("call_id") or provider not in NATIVE_HISTORY_PROVIDERS:
+        return {"threads": found, "next_cursor": None, "history_coverage": "managed_only"}
     seen = set()
     while position not in seen:
         seen.add(position)
         try:
             page = native_handoff_threads.find(records, scope, title, position or None, provider=provider)
         except SwarmError as error:
-            if found and error.code in {"native_history_unavailable", "native_history_unsupported", "provider_unavailable"}:
-                return {"threads": found, "next_cursor": None}
+            if error.code == "native_history_unsupported":
+                return {"threads": found, "next_cursor": None, "history_coverage": "managed_only"}
+            if found and error.code in {"native_history_unavailable", "native_auth_required", "provider_unavailable"}:
+                return {"threads": found, "next_cursor": None, "history_coverage": "native_history_unavailable"}
             raise
         native = []
         for row in page["threads"]:
@@ -116,8 +120,11 @@ def find(records, workspace, title="", cursor=None, *, provider):
                     or not isinstance(label, str) or title.casefold() not in label.casefold()):
                 continue
             if native_id not in claimed:
-                native.append({"id": native_id, "title": label, "workspace": scope, "provider": provider,
-                               "updated_at": row.get("updated_at")})
+                item = {"id": native_id, "title": label, "workspace": scope, "provider": provider,
+                        "updated_at": row.get("updated_at")}
+                if provider not in NATIVE_CONTINUATION_PROVIDERS:
+                    item["can_continue"] = False
+                native.append(item)
             elif title and native_id in eligible and not eligible[native_id]["title"]:
                 # An adopted native thread may have a native title and no local label.
                 # Its owner still authorizes this address, and the runner still owns delivery.
@@ -126,7 +133,8 @@ def find(records, workspace, title="", cursor=None, *, provider):
         if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen):
             raise SwarmError("invalid_thread_list", "The native session list returned an invalid cursor")
         if native or cursor is None:
-            return {"threads": found + native, "next_cursor": _encode(scope, provider, title, ["native", cursor]) if cursor else None}
+            return {"threads": found + native, "history_coverage": "managed_and_native",
+                    "next_cursor": _encode(scope, provider, title, ["native", cursor]) if cursor else None}
         position = cursor
     raise SwarmError("invalid_thread_list", "The native session list repeated a cursor")
 
@@ -349,6 +357,10 @@ def send(records, workspace, thread_id, prompt, *, request_id, provider, user_ap
                 if (not target and thread_id in claimed) or source.get("call_id"):
                     raise SwarmError("thread_not_found", "This conversation is unavailable to this sender in the selected project")
                 from . import native_handoff_threads
+                if provider not in NATIVE_CONTINUATION_PROVIDERS:
+                    if provider in NATIVE_HISTORY_PROVIDERS:
+                        raise SwarmError("native_thread_read_only", "Open the conversation in its original app to continue it")
+                    raise SwarmError("thread_not_found", "This provider can continue only an eligible AutoSwarm conversation")
                 selected = native_handoff_threads.require_thread(records, scope, thread_id, provider=provider)
                 if (selected["workspace"], selected["id"]) != (scope, thread_id):
                     raise SwarmError("native_session_mismatch", "The selected native session changed")

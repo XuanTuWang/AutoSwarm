@@ -39,7 +39,11 @@ class Muse:
         self.n.request("session/resume" if session else "session/start", params, self.started)
 
     def started(self, result):
-        self.n.session(result["session"]["sessionId"])
+        session = result["session"]["sessionId"]
+        requested = self.n.task.get("native_session_id")
+        if requested and requested != session:
+            raise SwarmError("native_session_mismatch", "Muse resumed a different session from the selected conversation")
+        self.n.session(session)
         self.accepting = True
         options = self.n.task.get("native_options", {})
 

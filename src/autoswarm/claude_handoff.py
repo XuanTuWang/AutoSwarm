@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import __version__, handoff, managed_handoff, codex_projects, project_actions, project_catalog, project_consent
 from .desk import codex_threads
+from .providers import BINARIES
 from .records import Records, SwarmError
 
 
@@ -22,12 +23,12 @@ def _tool(name, description, fields, required):
 
 
 PROJECT = "An absolute path returned by list_projects, or its unambiguous directory name."
-PROVIDER = "Target provider: codex, claude-code or dsh."
+PROVIDER = "Target provider: " + ", ".join(BINARIES) + "."
 TOOLS = {t["name"]: t for t in (
     _tool("list_projects", "Ask permission to list configured projects and direct project folders in configured roots.",
-          {"provider": "Use codex for native project display names and IDs.", "name": "Optional name substring.", "root": "Optional exact configured project root."}, []),
+          {"provider": "Use codex for native Codex projects. Other providers use workspace folders.", "name": "Optional name substring.", "root": "Optional exact configured project root."}, []),
     _tool("create_project", "Ask permission to create one empty local project directory.",
-          {"provider": "Use codex to also register the project in Codex.", "parent": "Exact configured project root.", "name": "One new folder name.", "request_id": "Stable retry key."},
+          {"provider": "Workspace provider. Codex also registers the project in its native registry.", "parent": "Exact configured project root.", "name": "One new folder name.", "request_id": "Stable retry key."},
           ["parent", "name", "request_id"]),
     _tool("create_thread", "Ask permission to start a new conversation in the exact project with a first message.",
           {"project": PROJECT, "project_id": "Optional native Codex project ID.", "provider": PROVIDER, "title": "Optional AutoSwarm label.", "prompt": "Exact first message.",
@@ -44,7 +45,7 @@ TOOLS = {t["name"]: t for t in (
           ["project", "prompt", "request_id"]),
     _tool("handoff_status", "Read a delivery receipt. After reconnecting, also supply its project and target provider.",
           {"receipt_id": "The retained receipt ID.", "project": PROJECT, "provider": PROVIDER}, ["receipt_id"]),
-    _tool("find_threads", "Find eligible project conversations in the selected provider. Omit title to include untitled sessions.",
+    _tool("find_threads", "Find eligible project conversations. Omit title to include untitled sessions. Inspect history_coverage and can_continue before sending.",
           {"provider": PROVIDER, "project": PROJECT, "project_id": "Optional native Codex project ID.", "title": "Title substring.", "cursor": "The next cursor from this search."},
           ["provider", "project"]),
     _tool("continue_thread", "Hand work to an explicitly selected native conversation returned by find_threads.",
@@ -141,16 +142,19 @@ class Connection:
             for project in projects:
                 self.project(str(project))
             provider, term = args.get("provider"), args.get("name", "")
-            if provider not in (None, "codex"):
-                raise ToolError("Use codex for its native project list or omit provider for folders.")
+            if provider is not None and provider not in BINARIES:
+                raise ToolError("Select a registered conversation provider.")
             found = project_catalog.browse(self.records, projects, roots, term, provider=provider)
-            if provider:
+            if provider == "codex":
                 rows = codex_projects.list_projects(self.records, found, term)
                 self.discovered.update((Path(row["path"]), found[Path(row["path"])]) for row in rows)
             else:
                 rows = project_catalog.rows(found)
                 self.discovered.update(found)
-            return {"projects": rows, "roots": list(map(str, roots))}
+            result = {"projects": rows, "roots": list(map(str, roots))}
+            if provider and provider != "codex":
+                result["project_type"] = "directory"
+            return result
         if name == "create_project":
             parent = self.root(args["parent"])
             result = project_actions.create_project(self.records, str(parent), args["name"], request_id=args["request_id"], provider=args.get("provider"))
@@ -163,7 +167,7 @@ class Connection:
             receipt_id = args["receipt_id"]
             scope = self.receipts.get(receipt_id)
             if "project" in args or "provider" in args:
-                if "project" not in args or args.get("provider") not in ("codex", "claude-code", "dsh"):
+                if "project" not in args or args.get("provider") not in BINARIES:
                     raise ToolError("Supply both the original project and its target provider.")
                 requested = (self.project(args["project"]), args["provider"])
                 if scope is not None and scope != requested:
@@ -179,8 +183,8 @@ class Connection:
 
         project = self.project(args["project"])
         provider = args.get("provider", "codex")
-        if provider not in ("codex", "claude-code", "dsh"):
-            raise ToolError("Choose codex, claude-code or dsh.")
+        if provider not in BINARIES:
+            raise ToolError("Choose one of the providers listed in the tool description.")
         project_id = args.get("project_id")
         if project_id and provider != "codex":
             raise ToolError("Only Codex supports a native project ID.")
@@ -196,7 +200,7 @@ class Connection:
             search = self.searches.get(scope)
             if cursor is None:
                 self.searches.pop(scope, None)
-                search = {"title": title, "ids": {}, "cursor": None}
+                search = {"title": title, "ids": {}, "read_only": set(), "cursor": None}
             elif not search or (title, cursor) != (search["title"], search["cursor"]):
                 raise ToolError("Use the next cursor from this project's same title search.")
             project_consent.confirm("find", project=project, provider=provider, title=title or None, **selection)
@@ -205,14 +209,18 @@ class Connection:
                 page = codex_threads.find_for_caller(self.records, project, title, cursor, **selection)
             else:
                 page = managed_handoff.find(self.records, project, title, cursor=cursor, provider=provider)
-            rows = [{k: row[k] for k in ("id", "title", "workspace", "updated_at")} for row in page["threads"]
+            rows = [{k: row[k] for k in ("id", "title", "workspace", "updated_at", "can_continue") if k in row} for row in page["threads"]
                     if row["workspace"] == project]
+            search["read_only"].update(row["id"] for row in rows if row.get("can_continue") is False)
             search["ids"].update((row["id"], row["title"]) for row in rows)
             search["cursor"] = page["next_cursor"]
             self.searches[scope] = search
             if Path(project) not in self.projects:
                 handoff.recover(self.records, project, approved_only=True)
-            return {"threads": rows, "next_cursor": page["next_cursor"]}
+            result = {"threads": rows, "next_cursor": page["next_cursor"]}
+            if "history_coverage" in page:
+                result["history_coverage"] = page["history_coverage"]
+            return result
 
         search = self.searches.get(scope)
         if not search or not search["ids"]:
@@ -222,6 +230,8 @@ class Connection:
             thread_id = next(iter(search["ids"]))
         if thread_id not in search["ids"]:
             raise ToolError("Select one exact thread_id returned by this project's search.")
+        if thread_id in search["read_only"]:
+            raise SwarmError("native_thread_read_only", "Open this conversation in its original app to continue it")
         project_consent.confirm("continue_thread", project=project, provider=provider, thread_id=thread_id,
                                 title=search["ids"][thread_id], prompt=args["prompt"], **selection)
         self.project(project)
@@ -299,6 +309,7 @@ def _safe_error(code):
             "invalid_project_name": "Choose one new folder name.",
             "project_creation_unknown": "Inspect the approved directory before making a new request.",
             "workspace_not_found": "The selected project directory is unavailable.",
+            "native_thread_read_only": "Continue this conversation in its original app. AutoSwarm can only look it up.",
             "codex_threads_unsupported": "This Codex version does not support account-scoped history.",
             "codex_thread_not_found": "The selected thread is no longer visible in this project.",
             "codex_threads_unavailable": "Codex could not list threads for this project.",
@@ -307,7 +318,7 @@ def _safe_error(code):
             "native_history_unavailable": "The provider could not list this project's sessions.",
             "native_history_unsupported": "The provider does not expose the required session interface.",
             "thread_not_found": "The conversation is unavailable in the selected project.",
-            "native_auth_required": "The configured Codex provider requires authentication.",
+            "native_auth_required": "Sign in to the selected provider, then retry.",
             "handoff_request_conflict": "This request ID already identifies a different handoff.",
             "handoff_not_found": "The handoff receipt is unavailable.",
             "handoff_workspace_mismatch": "The caller belongs to a different project.",
