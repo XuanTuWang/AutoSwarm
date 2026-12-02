@@ -6,6 +6,7 @@ import { combine, activity, turns } from './streams.mjs';
 import { processView } from './stream-ui.mjs';
 import { workerPreview, workerStatus, elapsed } from './worker-view.mjs';
 import { icon } from './icons.mjs';
+import { matchingSession, nativeAddress, topicPage } from './topics.mjs';
 import { openCodexHistory } from './codex-history.mjs';
 import { workSummary, liveSteps, latestActivity, durationText } from './turn-view.mjs';
 import { questionForm, encodeAnswer, describeRequest } from './interactions.mjs';
@@ -319,6 +320,8 @@ const badge = (state, label = t(labels[state] || state), kind = state) => {
   const symbol = {waiting:'approval',approval:'approval',question:'question',delegated:'clock',completed:'check',failed:'alert',cancelled:'minus',interrupted:'pause'}[kind];
   return `<span class="state ${escape(state)}">${state === 'running' ? '<span class="state-dot"></span>' : `<span class="state-symbol">${icon(symbol || 'clock')}</span>`}${escape(t(label))}</span>`;
 };
+const currentTopic = () => !overview && !composing && data.topics?.[selected];
+let pendingTopic = null;
 const current = () => view.sessions.find(s => s.id === selected);
 const summary = counts => `${counts.running ? `<span class="blue">${t('{count} 运行', { count: counts.running })}</span>` : ''}${counts.waiting ? `<span class="amber">${t('{count} 等你', { count: counts.waiting })}</span>` : ''}${counts.completed ? `<span>${t('{count} 已返回', { count: counts.completed })}</span>` : ''}`;
 function sessionSummary(session) {
@@ -418,7 +421,7 @@ function render(follow = false) {
   copies.clear(); copySeq = 0;
   app.classList.toggle('collapsed', collapsed);
   app.classList.toggle('worker-page', !!workerId);
-  app.innerHTML = `${workerId ? workerSidebar() : sidebar()}<main>${workerId && view.nodes.has(workerId) ? '' : header()}${browserPreview ? `<div class="preview-banner" role="status"><span>${t('浏览器预览 · 当前为示例数据，可切换会话、展开子任务查看')}</span><button data-action="settings">${t('连接真实记录 ↗')}</button></div>` : isDemo ? `<div class="preview-banner demo-banner" role="status"><span>${t('演示空间 · 示例数据，不连接真实 Agent，也不改动你的记录')}</span><button data-action="exit-demo">${t('退出演示，回到我的记录')}</button></div>` : ''}${status !== 'ready' ? `<div class="connection-banner ${status === 'error' ? 'error' : ''}" role="status">${escape(status === 'error' ? t(error) : t('正在读取本地记录…'))}<button data-action="reconnect">${t('重新连接')}</button></div>` : ''}${workerId && view.nodes.has(workerId) ? workerPage(view.nodes.get(workerId)) : composing ? newSessionPage() : overview ? overviewPage() : current() ? sessionPage(current()) : emptyPage()}</main>`;
+  app.innerHTML = `${workerId ? workerSidebar() : sidebar()}<main>${workerId && view.nodes.has(workerId) ? '' : header()}${browserPreview ? `<div class="preview-banner" role="status"><span>${t('浏览器预览 · 当前为示例数据，可切换会话、展开子任务查看')}</span><button data-action="settings">${t('连接真实记录 ↗')}</button></div>` : isDemo ? `<div class="preview-banner demo-banner" role="status"><span>${t('演示空间 · 示例数据，不连接真实 Agent，也不改动你的记录')}</span><button data-action="exit-demo">${t('退出演示，回到我的记录')}</button></div>` : ''}${status !== 'ready' ? `<div class="connection-banner ${status === 'error' ? 'error' : ''}" role="status">${escape(status === 'error' ? t(error) : t('正在读取本地记录…'))}<button data-action="reconnect">${t('重新连接')}</button></div>` : ''}${workerId && view.nodes.has(workerId) ? workerPage(view.nodes.get(workerId)) : composing ? newSessionPage() : overview ? overviewPage() : currentTopic() ? topicPage(currentTopic(), view.sessions, { escape, logo }) : current() ? sessionPage(current()) : emptyPage()}</main>`;
   const pane = document.querySelector('.conversation-scroll'); if (pane) pane.scrollTop = assistant && returning && assistantScroll.has(page) ? assistantScroll.get(page) : scroll;
   const dock = document.querySelector('.dock-body'); if (dock) dock.scrollTop = dockScroll;
   for (const el of app.querySelectorAll('details')) { if (openDetails.includes(el.dataset.key)) el.open = true; else if (el.open && closedDetails.has(el.dataset.key)) el.open = false; }
@@ -448,7 +451,25 @@ function sidebar() {
   const sessions = view.sessions.filter(s => !search || [s.name, workspaceOf(s), ...s.members.map(n => n.provider)].join(' ').toLowerCase().includes(search.toLowerCase()));
   const waiting = [...view.nodes.values()].reduce((n, node) => n + node.requests.filter(r => r.needsUser).length, 0);
   const groups = new Map();
-  for (const s of sessions) { const w = workspaceOf(s); if (!groups.has(w)) groups.set(w, []); groups.get(w).push(s); }
+  const linked = new Map();
+  for (const topic of Object.values(data.topics || {})) {
+    for (const binding of topic.bindings) {
+      const session = matchingSession(view.sessions, topic.workspace, binding);
+      if (session) linked.set(session.id, topic.topic_id);
+    }
+  }
+  for (const s of sessions.filter(s => !linked.has(s.id))) { const w = workspaceOf(s); if (!groups.has(w)) groups.set(w, []); groups.get(w).push(s); }
+  const topicsByWorkspace = new Map();
+  for (const topic of Object.values(data.topics || {})) {
+    if (search && ![topic.title, topic.workspace, ...topic.bindings.flatMap(b => [b.provider, b.title, b.thread_id])].join(' ').toLowerCase().includes(search.toLowerCase())) continue;
+    if (!groups.has(topic.workspace)) groups.set(topic.workspace, []);
+    if (!topicsByWorkspace.has(topic.workspace)) topicsByWorkspace.set(topic.workspace, []);
+    topicsByWorkspace.get(topic.workspace).push(topic);
+  }
+  function topicItem(topic) {
+    const on = !overview && !composing && (selected === topic.topic_id || linked.get(selected) === topic.topic_id);
+    return `<button class="session-item ${on ? 'active' : ''}" data-session="${escape(topic.topic_id)}" title="${escape(t('项目话题') + ' · ' + topic.title)}"${on ? ' aria-current="page"' : ''}><span class="session-line">${icon('layers')}<strong>${escape(topic.title)}</strong></span></button>`;
+  }
   function item(s) {
     const on = selected === s.id && !overview && !composing, asks = s.members.reduce((n, node) => n + node.requests.filter(r => r.needsUser).length, 0);
     const state = asks ? `<span class="session-state is-waiting">${t('{count} 等你', { count: asks })}</span>` : !s.done ? `<span class="session-state is-running" title="${t('进行中')}"><i></i></span>` : `<time>${escape(relTime(s.updated))}</time>`;
@@ -458,9 +479,9 @@ function sidebar() {
   // The icon rail (collapsed, or a narrow window) shows every session as its agent's logo.
   const recent = new Set([...groups.keys()].slice(0, 3)), rail = collapsed || window.innerWidth <= 860;
   function group([w, list]) {
-    const here = list.some(s => s.id === selected && !overview && !composing), live = list.some(s => !s.done);
+    const here = currentTopic()?.workspace === w || (!overview && !composing && data.topics?.[linked.get(selected)]?.workspace === w) || list.some(s => s.id === selected && !overview && !composing), live = list.some(s => !s.done);
     const open = search || rail ? true : workspaceOpen.has(w) ? workspaceOpen.get(w) : groups.size <= 4 || here || live || recent.has(w);
-    return `<div class="workspace-group ${open ? 'is-open' : ''} ${here ? 'has-current' : ''}"><button class="workspace-row" data-workspace-toggle="${escape(w)}" aria-expanded="${open}" title="${escape(w ? displayPath(w) : t('未知工作目录'))}">${icon(open ? 'folder-open' : 'folder')}<span class="sidebar-text">${escape(w ? baseName(w) : t('其他'))}</span>${!open && live ? '<i class="group-live" aria-hidden="true"></i>' : ''}</button>${open ? `<div class="workspace-sessions">${list.map(item).join('')}</div>` : ''}</div>`;
+    return `<div class="workspace-group ${open ? 'is-open' : ''} ${here ? 'has-current' : ''}"><button class="workspace-row" data-workspace-toggle="${escape(w)}" aria-expanded="${open}" title="${escape(w ? displayPath(w) : t('未知工作目录'))}">${icon(open ? 'folder-open' : 'folder')}<span class="sidebar-text">${escape(w ? baseName(w) : t('其他'))}</span>${!open && live ? '<i class="group-live" aria-hidden="true"></i>' : ''}</button>${open ? `<div class="workspace-sessions">${(topicsByWorkspace.get(w) || []).map(topicItem).join('')}${list.map(item).join('')}</div>` : ''}</div>`;
   }
   const s = current(), context = isDemo ? [t('演示空间'), t('示例数据 · 不连接真实 Agent')] : status !== 'ready' ? ['AutoSwarm', t('等待连接')] : composing ? [t('新会话'), t('实时同步')]
     : overview ? [t('私人助理'), t('{count} 个会话 · 实时同步', { count: view.sessions.length })] : s ? [t('本会话'), t('{count} 个 Agent · 实时同步', { count: s.members.length })] : ['AutoSwarm', t('实时同步')];
@@ -487,11 +508,17 @@ function header() {
     const place = task.workspace || assistantSettings.workspace;
     return `<div class="page-header assistant-header"><div class="page-heading"><div class="heading-line"><h1>${t('私人助理')}</h1><div class="header-chips"><button class="meta-chip" data-action="settings" title="${t('助理设置')}">${logo(provider)}<span>${escape(providers[provider] || provider)}${tuned ? ` · ${escape(tuned)}` : ''}</span></button>${place ? `<span class="meta-chip" title="${escape(displayPath(place))}">${icon('folder')}<span>${escape(baseName(place))}</span></span>` : ''}</div></div>${tabBar()}</div>${headerControls()}</div>`;
   }
+  const topic = currentTopic();
+  if (topic) return `<div class="page-header"><div class="page-heading topic-heading"><h1>${escape(topic.title)}</h1><span class="meta-chip" title="${escape(topic.workspace)}">${icon('layers')}${t('项目话题')} · ${escape(baseName(topic.workspace))}</span></div>${headerControls()}</div>`;
   const s = current();
   if (!s) return `<div class="page-header"><div class="page-heading"><h1>${t('连接你的 Agent 团队')}</h1></div>${headerControls()}</div>`;
   const tuned = !s.external ? [s.latest.task.model, s.latest.task.effort].filter(Boolean).join(' · ') : '', place = workspaceOf(s);
+  const existingTopic = Object.values(data.topics || {}).find(topic => topic.bindings.some(b => matchingSession([s], topic.workspace, b)));
+  const deskOwner = data.desk?.controller_id;
+  const topicAction = existingTopic ? `<button class="meta-chip" data-session="${escape(existingTopic.topic_id)}">${icon('layers')}${t('查看项目话题')}</button>` :
+    desk.beginTopic && !isDemo && !s.external && s.owner && s.owner === deskOwner && nativeAddress(s) ? `<button class="meta-chip" data-action="begin-topic">${icon('layers')}${t('设为项目话题')}</button>` : '';
   const mode = !s.external && (data.agents[s.id]?.permission || s.latest.task.permission);
-  return `<div class="page-header"><div class="page-heading"><div class="heading-line"><h1 title="${escape(s.name)}">${escape(s.name)}</h1><div class="header-chips"><span class="meta-chip">${logo(s.provider)}<span>${s.external ? t('外部主控 · ') : t('主控 · ')}${escape(providers[s.provider] || s.provider)}${tuned ? ` · ${escape(tuned)}` : ''}</span></span>${place ? `<span class="meta-chip" title="${escape(displayPath(place))}">${icon('folder')}<span>${escape(baseName(place))}</span></span>` : ''}${mode ? permissionChip(s.provider, mode, 'session-permission', 'menu-down', t('这个会话的权限 · 从下一条消息开始生效')) : ''}</div></div>${tabBar()}</div>${headerControls()}</div>`;
+  return `<div class="page-header"><div class="page-heading"><div class="heading-line"><h1 title="${escape(s.name)}">${escape(s.name)}</h1><div class="header-chips"><span class="meta-chip">${logo(s.provider)}<span>${s.external ? t('外部主控 · ') : t('主控 · ')}${escape(providers[s.provider] || s.provider)}${tuned ? ` · ${escape(tuned)}` : ''}</span></span>${place ? `<span class="meta-chip" title="${escape(displayPath(place))}">${icon('folder')}<span>${escape(baseName(place))}</span></span>` : ''}${topicAction}${mode ? permissionChip(s.provider, mode, 'session-permission', 'menu-down', t('这个会话的权限 · 从下一条消息开始生效')) : ''}</div></div>${tabBar()}</div>${headerControls()}</div>`;
 }
 
 function emptyPage() {
@@ -1017,7 +1044,20 @@ document.addEventListener('click', async event => {
     if (button.dataset.focusRequest) { document.getElementById(button.dataset.focusRequest)?.scrollIntoView({behavior:'smooth',block:'center'}); return; }
     if (button.dataset.window) return desk.window(button.dataset.window);
     if (button.dataset.close) return document.getElementById(button.dataset.close).close();
-    if (button.dataset.session) { selected = button.dataset.session; overview = false; composing = false; workerId = null; expanded.clear(); render(); document.querySelector('.conversation-scroll').scrollTop = 0; return; }
+    if (button.dataset.action === 'begin-topic') {
+      const session = current(), home = data.home;
+      if (!session || button.disabled) return;
+      button.disabled = true;
+      try {
+        const result = await desk.beginTopic(session.id, session.name, workspaceOf(session));
+        if (result?.topic_id && home === data.home && current()?.id === session.id && !overview && !composing) {
+          pendingTopic = { topicId: result.topic_id, origin: session.id };
+          openTopic(); render();
+        }
+      } finally { button.disabled = false; }
+      return;
+    }
+    if (button.dataset.session) { pendingTopic = null; selected = button.dataset.session; overview = false; composing = false; workerId = null; expanded.clear(); render(); document.querySelector('.conversation-scroll').scrollTop = 0; return; }
     if (button.dataset.worker) { const id = button.dataset.worker; expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); return; }
     if (button.dataset.detail) { workerId = button.dataset.detail; render(); document.querySelector('.conversation-scroll').scrollTop=0; return; }
     if (button.dataset.chatWorker) { workerId=button.dataset.chatWorker; render(); document.querySelector('#chat-input')?.focus(); return; }
@@ -1094,6 +1134,12 @@ function openPending() {
   if (!pendingSession || !view.sessions.some(s => s.id === pendingSession)) return;
   selected = pendingSession; pendingSession = null; composing = false; overview = false; workerId = null; expanded.clear();
 }
+function openTopic() {
+  if (pendingTopic && data.topics?.[pendingTopic.topicId]) {
+    if (selected === pendingTopic.origin && !overview && !composing) selected = pendingTopic.topicId;
+    pendingTopic = null;
+  }
+}
 function receive(frame) {
   if (!frame) return;
   let changedHome = false;
@@ -1114,7 +1160,7 @@ function receive(frame) {
     const priorTarget = current()?.target;
     status = 'ready'; data = frame.data; view = project(data);
     if(priorTarget && view.sessions.some(s=>s.id===priorTarget))selected=priorTarget;
-    if (lastHome !== data.home || wasDemo !== isDemo) { changedHome = true; composing = false; pendingSession = null; sessionDraft = { prompt: '' }; stopping.clear(); assistantScroll.clear(); nativeCache.clear(); streamCache.clear(); loaded.clear(); limits.clear(); workerId = null; overview = true; assistantDraft = assistantDrafts.get(data.home) || ''; assistantError = ''; assistantSubmitting = false; }
+    if (lastHome !== data.home || wasDemo !== isDemo) { changedHome = true; pendingTopic = null; composing = false; pendingSession = null; sessionDraft = { prompt: '' }; stopping.clear(); assistantScroll.clear(); nativeCache.clear(); streamCache.clear(); loaded.clear(); limits.clear(); workerId = null; overview = true; assistantDraft = assistantDrafts.get(data.home) || ''; assistantError = ''; assistantSubmitting = false; }
     for (const key of questionDrafts.keys()) if (key.startsWith(data.home + ':') && !data.requests[key.slice(data.home.length+1)]?.pending) questionDrafts.delete(key);
     lastHome = data.home;
     for (const call of Object.values(data.calls)) if (call.stream?.events) {
@@ -1124,7 +1170,8 @@ function receive(frame) {
     }
     openPending();
     for (const id of [...stopping]) if (data.calls[id]?.state !== 'running') stopping.delete(id);
-    if (!view.sessions.some(s => s.id === selected)) selected = view.sessions[0]?.id;
+    openTopic();
+    if (!data.topics?.[selected] && !view.sessions.some(s => s.id === selected)) selected = view.sessions[0]?.id;
   } else { status = frame.event; error = frame.message || ''; }
   if (changedHome) { const pane=document.querySelector('.conversation-scroll'); if(pane)pane.scrollTop=0; }
   render(!changedHome);

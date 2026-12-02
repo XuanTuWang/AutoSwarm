@@ -1275,3 +1275,7 @@ button.meta-chip:hover { background: var(--fill-strong); color: var(--text); }
 .markdown code[data-path]:hover { color: var(--accent-text); }
 @media (max-width: 900px) { .preview-pane { position: absolute; z-index: 30; inset: 0 0 0 auto; width: 100% !important; max-width: none; min-width: 0; } }
 
+
+.topic-heading .meta-chip { align-self: flex-start; }
+.topic-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
+.topic-view code { overflow-wrap: anywhere; }

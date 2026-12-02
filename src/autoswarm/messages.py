@@ -195,7 +195,7 @@ def can_send(source, destination):
     )
 
 
-def send(records, target, content, *, sender=None, interrupt=False, reply_to=None, kind="agent_message", internal=False, delivery_mode=None, attachments=None, native_target=None):
+def send(records, target, content, *, sender=None, interrupt=False, reply_to=None, kind="agent_message", internal=False, delivery_mode=None, attachments=None, native_target=None, _message_id=None):
     sender = sender or identity(records)
     target = resolve(records, target, sender)
     source, destination = agent(records, sender), agent(records, target)
@@ -209,7 +209,7 @@ def send(records, target, content, *, sender=None, interrupt=False, reply_to=Non
         if source.get("call_id"):
             raise SwarmError("peer_not_allowed", "The assigning parent did not authorize communication with this peer")
         raise SwarmError("peer_not_allowed", "This conversation belongs to another controller")
-    message_id = "msg_" + uuid.uuid4().hex
+    message_id = _message_id or "msg_" + uuid.uuid4().hex
     message = {"kind": kind, "message_id": message_id, "from": sender, "to": target, "content": content,
                "interrupt": interrupt, "reply_to": reply_to, "created_at": now()}
     if delivery_mode:

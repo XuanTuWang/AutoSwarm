@@ -13,6 +13,7 @@ AutoSwarm 有两种用法：**插件式**（一份 Skill 加 CLI，装进任意�
 | 原生 agent 适配 | `providers.py`、`native.py`、`acp.py`、`muse.py` | 构造 argv，以原生双向接口传递任务、批准和结果，保留 session ID；同一 ACP 客户端供多个产品复用 |
 | 批准交接 | `approvals.py` | 每个请求独立保存、回传及回复，主 agent 可配置代批；复用现有宿主通道 |
 | 会话通信 | `messages.py` | 保存定向消息，校验父 agent 指定的同伴规则，处理运行中输入、原生中断和原会话续作；通信异常交回分派者 |
+| 项目话题 | `conversation_topics.py`、`topic_routes.py`、`desk/topics.py` | 在项目目录内把各个 Agent 的原生会话编号关联到同一话题，按已有通信权限投递用户批准的消息，并在 Desk 展示派发记录 |
 | 调用执行 | `runner.py`、`platform.py` | 每次调用独立运行，收集最终结果、处理取消和进程身份；无需常驻调度服务 |
 | 原主会话回传 | `hosts.py`、`wire.py`、`hooks.py`、`assets/opencode.js` | 连接实际原主会话，处理等待、忙碌、空闲三个场景；宿主能力与子 agent 品牌相互独立 |
 | 小型记录 | `records.py` | 保存委派、结果及交付凭据；使用原子文件发布与操作系统锁，不复制原生完整历史 |

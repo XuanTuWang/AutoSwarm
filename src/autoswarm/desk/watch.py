@@ -17,7 +17,7 @@ from pathlib import Path
 from autoswarm import platform
 from autoswarm.records import data_home, read_json
 from autoswarm.capture import settings
-from . import native_calls
+from . import native_calls, topics
 from .streams import page
 
 
@@ -141,6 +141,7 @@ class Scanner:
         native = bound_conversations(agents)
         return {"home": str(self.home), "exists": self.home.is_dir(), "agents": agents, "native_conversations": native,
                 "calls": calls, "requests": requests, "messages": messages,
+                "topics": topics.snapshot(self.home, calls, messages, self.load, self.warnings),
                 "warnings": self.warnings, "capture": settings(config)["capture"], "events": settings(config)}
 
     def native_streams(self, calls):
@@ -201,8 +202,8 @@ class Changes:
 def diff(previous, current):
     events = []
     for collection, event in (("agents", "agent.changed"), ("calls", "call.changed"),
-                              ("requests", "approval.changed"), ("messages", "message.changed")):
-        before, after = previous[collection], current[collection]
+                              ("topics", "topic.changed"), ("requests", "approval.changed"), ("messages", "message.changed")):
+        before, after = previous.get(collection, {}), current.get(collection, {})
         for key, value in after.items():
             if before.get(key) != value:
                 events.append({"event": event, "id": key, "value": value})

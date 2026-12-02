@@ -151,6 +151,11 @@ def _native_state(records, entry):
             return "unknown", "native_delivery_uncertain"
     if result is None:
         return "pending", None
+    return native_result_state(entry, result)
+
+
+def native_result_state(entry, result):
+    """Interpret an existing native result without probing or writing a lease."""
     if result.get("outcome") == "completed" and result.get("native_session_id") == entry["thread_id"]:
         return "completed", None
     code = result.get("error_code")
@@ -170,26 +175,30 @@ def _native_state(records, entry):
     return "unknown", code or "native_delivery_uncertain"
 
 
+def mailbox_receipt_state(receipt):
+    """A completed native turn is stronger evidence than a write to stdin."""
+    raw = receipt.get("state", "queued")
+    if raw == "delivered" and receipt.get("mechanism") == "native_turn_completed":
+        return "completed"
+    if raw == "needs_attention":
+        return "not_sent" if receipt.get("error_code") in {
+            "native_session_busy", "native_session_mismatch", "recipient_unavailable", "stopped"} else "unknown"
+    return "queued" if raw == "queued" else "pending"
+
+
 def _view(records, entry):
     state, code = entry["state"], entry.get("error_code")
     if entry.get("message_id"):
         path = messages.agent_path(records, entry["agent_id"]) / "messages" / entry["message_id"]
         receipt = read_json(path / "delivery.json", {}) or {}
         code = receipt.get("error_code")
-        raw = receipt.get("state", "queued")
-        if raw == "delivered" and receipt.get("mechanism") == "native_turn_completed":
-            state = "completed"
-        elif raw == "needs_attention":
-            state = "not_sent" if code in {"native_session_busy", "native_session_mismatch", "recipient_unavailable", "stopped"} else "unknown"
-        else:
-            # For these transports, writing stdin creates no native acceptance ACK.
-            state = "queued" if raw == "queued" else "pending"
-            if state == "pending" and receipt.get("call_id"):
-                directory = records.call(receipt["call_id"])
-                if (directory / "result.json").exists() or not platform.running(read_json(directory / "handle.json")):
-                    # A cancellation or process loss can leave a write without a turn receipt.
-                    latest = read_json(path / "delivery.json", {}) or {}
-                    state = "completed" if latest.get("mechanism") == "native_turn_completed" else "unknown"
+        state = mailbox_receipt_state(receipt)
+        if state == "pending" and receipt.get("call_id"):
+            directory = records.call(receipt["call_id"])
+            if (directory / "result.json").exists() or not platform.running(read_json(directory / "handle.json")):
+                # A cancellation or process loss can leave a write without a turn receipt.
+                latest = read_json(path / "delivery.json", {}) or {}
+                state = "completed" if latest.get("mechanism") == "native_turn_completed" else "unknown"
     elif state == "pending" and entry.get("call_id"):
         try:
             state, code = _native_state(records, entry)

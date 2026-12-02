@@ -48,3 +48,14 @@ When the user asks for a **fresh conversation in an existing project**, use `cre
 When the user asks for a **new project**, use `create_project` or `handoff new-project --parent <absolute-directory> --name "<single folder name>" --request-id <key>`. Specify `--provider codex` (MCP: `provider: "codex"`) to create the folder and register the project in Codex. Other providers, or no provider selection, create a local project folder. Starting a conversation there requires its own approval. For a partially registered Codex project, retry the original request with the original key.
 
 The native confirmation shows the destination and the complete message before sending. Let the user click it themselves. A denied or unavailable confirmation ends the action. Do not switch interfaces to retry a declined operation.
+
+## Share a project topic
+
+A topic groups the provider conversations that work on the same subject in one project directory. Each keeps its own history. Use the calling chat's native identity to find its topic, even if several topics have identical names.
+
+1. Run `handoff topic-current` (MCP: `current_topic`). If this identifiable chat has no topic and the user wants to start one, run `handoff topic-begin --cwd <project> --title "<subject>" --request-id <key>` (`begin_topic`).
+2. If the user names an existing destination, use the project conversation search above. Let them select any ambiguous match. Run `handoff topic-link --provider <provider> --thread <selected-id> --request-id <key>` (`link_topic_thread`) to link that exact chat.
+3. To delegate within the topic, run `handoff topic-route --provider <provider> --input <file> --request-id <key>` (`route_topic`). Include `--context "<background>"` or the MCP `context` field only for background the recipient needs. When targeting a named Codex sidebar project, select it using the project lookup and pass its exact `--project-id` (MCP: `project_id`). The approval identifies the topic and the proposed message. If this provider has no linked conversation, the approval offers to start one. A rejection ends the operation. If an existing target is outside a managed agent's messaging grants, ask its owner to make the handoff. Do not open a substitute chat.
+4. Check `handoff topic-status --request-id <same-key>` (`topic_route_status`) from the sending chat. Use the same key to retry identical work. Report a queued or pending message as waiting. When the recipient later delegates, run `topic-current` there and route from that topic.
+
+A shared connector may serve several chats without identifying the active one. If the host provides no verifiable conversation identity, explain that automatic topic selection is unavailable there. The user can still choose a project and target with `find_threads` and `continue_thread`. Never select a source by the last project opened, prompt the user for another chat's credentials, or guess from a matching title.

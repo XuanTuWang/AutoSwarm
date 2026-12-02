@@ -16,6 +16,10 @@ _ACTIONS = {
     "create_project": "Create this project?",
     "create_thread": "Create a conversation in this project?",
     "continue_thread": "Continue this conversation?",
+    "begin_topic": "Use this conversation to start a project topic?",
+    "link_topic": "Link this existing conversation to the topic?",
+    "create_topic_thread": "Create a conversation for this topic and send its first message?",
+    "send_topic": "Send this message to the conversation linked to this topic?",
 }
 
 # User-controlled fields travel as data over standard input, never as script source.
@@ -148,6 +152,8 @@ def confirm(
     action: str, *, project: str | Path | list[str | Path] | tuple[str | Path, ...], provider: str | None = None,
     title: str | None = None, thread_id: str | None = None,
     prompt: str | None = None, parent: str | Path | None = None, roots: tuple[str, ...] = (), project_id: str | None = None,
+    topic_id: str | None = None, conversation_title: str | None = None,
+    source_provider: str | None = None, source_thread_id: str | None = None,
 ) -> None:
     """Return only after the user explicitly chooses Allow Once for these details."""
     if action not in _ACTIONS or (not project and not (action == "list_projects" and roots)):
@@ -160,7 +166,9 @@ def confirm(
         fields = [("Project", project)]
     fields.extend(("List direct child directories of", root) for root in roots)
     fields.extend([("Parent directory", parent), ("Provider", provider),
-                   ("Codex project ID", project_id), ("Title", title), ("Conversation ID", thread_id)])
+                   ("Codex project ID", project_id), ("Topic" if "topic" in action else "Title", title),
+                   ("Topic ID", topic_id), ("Conversation ID", thread_id), ("Conversation title", conversation_title),
+                   ("From provider", source_provider), ("From conversation", source_thread_id)])
     # Quoting keeps newlines in titles and paths from being mistaken for other fields.
     details = "\n".join(f"{label}: {json.dumps(str(value), ensure_ascii=False)}"
                         for label, value in fields if value is not None)

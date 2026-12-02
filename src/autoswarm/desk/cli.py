@@ -23,6 +23,11 @@ def register(commands) -> None:
     item.add_argument("--thread", required=True, help="Native thread ID from find-codex")
     item.add_argument("prompt", nargs="?")
     item.add_argument("--input", help="UTF-8 user message file; '-' reads stdin")
+    item = desk_commands.add_parser("begin-topic", help="Use this Desk main conversation as a shared project topic")
+    item.add_argument("target", help="Agent ID of the Desk main conversation")
+    item.add_argument("--cwd", required=True)
+    item.add_argument("--title", required=True)
+    item.add_argument("--request-id", required=True)
     item = desk_commands.add_parser("transcript", help="Read one of this Desk's assistant conversations: its latest exchanges")
     item.add_argument("target", help="agent_id of the assistant conversation")
     item.add_argument("--limit", type=int, default=20, help="How many latest exchanges (default 20, at most 200)")
@@ -72,6 +77,11 @@ def dispatch(args, records, prompt_from):
         return codex_threads.find(records, args.cwd, args.title, cursor=args.cursor)
     if args.desk_command == "continue-codex":
         return control.continue_codex(records, args.controller, args.cwd, args.thread, prompt_from(args))
+    if args.desk_command == "begin-topic":
+        from autoswarm.conversation_topics import begin_desk
+        control._human(records, args.controller)
+        return begin_desk(records, args.cwd, args.title, agent_id=args.target, request_id=args.request_id,
+                          controller=args.controller)
     if args.desk_command == "transcript":
         return control.transcript(records, args.controller, args.target, args.limit)
     if args.desk_command == "message":

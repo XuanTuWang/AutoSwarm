@@ -24,7 +24,22 @@ def _tool(name, description, fields, required):
 
 PROJECT = "An absolute path returned by list_projects, or its unambiguous directory name."
 PROVIDER = "Target provider: " + ", ".join(BINARIES) + "."
+TOPIC_PROJECT = "Optional authorized project. Omit to use the identified calling conversation's project."
 TOOLS = {t["name"]: t for t in (
+    _tool("current_topic", "Show this conversation's project topic and linked native conversations.",
+          {"project": TOPIC_PROJECT}, []),
+    _tool("begin_topic", "Ask permission to start a project topic from the identified calling conversation.",
+          {"project": TOPIC_PROJECT, "title": "Name of the shared topic.", "request_id": "Stable retry key."}, ["title", "request_id"]),
+    _tool("link_topic_thread", "Ask permission to attach one selected existing native conversation to this topic.",
+          {"project": TOPIC_PROJECT, "provider": PROVIDER, "thread_id": "Exact native ID from the project search.",
+           "request_id": "Stable retry key."}, ["provider", "thread_id", "request_id"]),
+    _tool("route_topic", "Ask permission to send to this topic's conversation on the target provider. If none is linked, ask to create one.",
+          {"project": TOPIC_PROJECT, "provider": PROVIDER, "project_id": "Optional exact native Codex project ID.",
+           "prompt": "Exact task to send.",
+           "context": "Optional background the target should receive.", "request_id": "Stable retry key."},
+          ["provider", "prompt", "request_id"]),
+    _tool("topic_route_status", "Inspect an outgoing request from the identified conversation in this topic.",
+          {"project": TOPIC_PROJECT, "request_id": "The original route request ID."}, ["request_id"]),
     _tool("list_projects", "Ask permission to list configured projects and direct project folders in configured roots.",
           {"provider": "Use codex for native Codex projects. Other providers use workspace folders.", "name": "Optional name substring.", "root": "Optional exact configured project root."}, []),
     _tool("create_project", "Ask permission to create one empty local project directory.",
@@ -65,7 +80,7 @@ class ProtocolError(Exception):
         self.code = code
 
 
-def _projects(records, values):
+def _paths(values):
     paths = []
     for value in values:
         path = Path(value)
@@ -74,7 +89,11 @@ def _projects(records, values):
         path = path.resolve(strict=True)
         if path not in paths:
             paths.append(path)
-    # A managed caller keeps its own scope even if this MCP is configured for several projects.
+    return paths
+
+
+def _projects(records, projects, roots):
+    projects, roots = _paths(projects), _paths(roots)
     workspace = None
     if call_id := os.environ.get("AUTOSWARM_CALL_ID"):
         try:
@@ -92,19 +111,21 @@ def _projects(records, values):
         if workspace is not None and (not isinstance(workspace, str) or not Path(workspace).is_absolute()):
             raise ValueError("Invalid caller workspace")
     if workspace is not None:
-        paths = [p for p in paths if p == Path(workspace).resolve(strict=True)]
-    if not paths:
+        selected = Path(workspace).resolve(strict=True)
+        direct_child = (Path(workspace) == selected and not selected.name.startswith(".")
+                        and selected.is_dir() and selected.parent in roots)
+        projects = [selected] if selected in projects or direct_child else []
+        roots = [p for p in roots if p == selected]
+    if not projects and not roots:
         raise ValueError("No authorized project directory for this connection")
-    return paths
+    return projects, roots
 
 
 class Connection:
     def __init__(self, records, projects, roots=()):
         self.records = records
-        allowed = _projects(records, [*projects, *roots])
-        self.projects = [path for path in allowed if any(Path(p).resolve() == path for p in projects)]
-        self.roots = [path for path in allowed if any(Path(p).resolve() == path for p in roots)]
-        self.identities = {p: p.stat() for p in allowed}
+        self.projects, self.roots = _projects(records, projects, roots)
+        self.identities = {p: p.stat() for p in [*self.projects, *self.roots]}
         self.discovered = {}
         self.version = None
         self.ready = False
@@ -127,12 +148,42 @@ class Connection:
                 return path
         raise ToolError("Select an existing configured project root.")
 
+    def topic_project(self, selection):
+        if selection is not None:
+            return self.project(selection)
+        from . import conversation_topics
+        path = Path(conversation_topics.workspace_for_actor(self.records))
+        if path not in self.projects and path not in self.discovered:
+            # Only a verified actor may infer a direct child of a configured root.
+            self.root(str(path.parent))
+            if path.name.startswith(".") or path.resolve() != path or not path.is_dir():
+                raise ToolError("The linked project is unavailable.")
+            return str(path)
+        return self.project(str(path))
+
     def call(self, name, args):
         schema = TOOLS[name]["inputSchema"]
         if (not isinstance(args, dict) or set(args) - schema["properties"].keys() or
                 not set(schema["required"]).issubset(args) or
                 any(not isinstance(v, str) or not v.strip() for v in args.values())):
             raise ToolError("Supply the required nonempty string arguments from the tool schema.")
+        if name in {"begin_topic", "current_topic", "link_topic_thread", "route_topic", "topic_route_status"}:
+            from . import conversation_topics, topic_routes
+            project = self.topic_project(args.get("project"))
+            if name == "current_topic":
+                return conversation_topics.current(self.records, project)
+            key = args["request_id"]
+            if name == "begin_topic":
+                return conversation_topics.begin(self.records, project, args["title"], request_id=key)
+            if name == "topic_route_status":
+                return topic_routes.status(self.records, project, key)
+            provider = args["provider"]
+            if provider not in BINARIES:
+                raise ToolError("Select a registered conversation provider.")
+            if name == "link_topic_thread":
+                return conversation_topics.link(self.records, project, provider, args["thread_id"], request_id=key)
+            return topic_routes.route(self.records, project, provider, args["prompt"], request_id=key,
+                                      context=args.get("context"), project_id=args.get("project_id"))
         if name == "list_projects":
             projects, roots = self.projects, self.roots
             if "root" in args:
@@ -323,6 +374,17 @@ def _safe_error(code):
             "handoff_not_found": "The handoff receipt is unavailable.",
             "handoff_workspace_mismatch": "The caller belongs to a different project.",
             "peer_not_allowed": "The calling agent is not authorized to address this thread.",
+            "topic_identity_unavailable": "This client does not identify its current chat. Select a target via find_threads or use a linked native chat.",
+            "topic_not_linked": "No topic is linked to this chat. To start one, choose its project and use begin_topic.",
+            "topic_already_linked": "This chat already belongs to a topic. Use current_topic to see it.",
+            "topic_binding_conflict": "A conversation or provider is already linked. Check the current topic before continuing.",
+            "topic_binding_pending": "A conversation is being created for this topic. Check the original request.",
+            "topic_request_conflict": "This request ID belongs to a different topic operation.",
+            "topic_workspace_mismatch": "This topic belongs to a different project directory.",
+            "topic_target_unavailable": "The selected conversation is unavailable to this caller in this project.",
+            "topic_target_pending": "Another request is creating this conversation. Check its original route status.",
+            "topic_request_not_found": "No route matches this request ID in the current topic and sending chat.",
+            "topic_changed": "The approved topic or native address changed. Review the current topic.",
             "codex_thread_owned": "The selected thread belongs to another controller.",
             "ambiguous_codex_binding": "Multiple local bindings refer to the selected thread.",
             "codex_binding_mismatch": "The selected thread's retained binding has changed.",

@@ -201,6 +201,11 @@ def _call_state(records, entry):
         info = engine.inspect_call(records, entry["call_id"])
     except (SwarmError, OSError, ValueError):
         return {"state": "unknown", "error_code": "native_delivery_uncertain"}
+    return native_turn_state(entry, info)
+
+
+def native_turn_state(entry, info):
+    """Interpret one Codex turn from an already inspected call."""
     result = info.get("result") or {}
     if info["native_session_id"] != entry["thread_id"]:
         return {"state": "unknown", "error_code": "native_session_mismatch"}
@@ -264,7 +269,16 @@ def _selected(records, entry):
     sender = entry["sender"]
     source = _sender(records, sender, workspace)
     target = recipient(records, sender, workspace, thread_id)
-    if source.get("call_id") and (not target or target.get("owner_id") != sender):
+    if entry.get("topic_parent"):
+        # A topic reply can use this child's original host bridge. Recheck the
+        # normal parent grant on every queued attempt, including after restart.
+        binding = (target or {}).get("parent") or {}
+        if (not source.get("call_id") or source.get("owner_id") != entry["topic_parent"] or not target
+                or target["agent_id"] != entry["topic_parent"] or target.get("call_id")
+                or binding.get("session_id") != thread_id or binding.get("host") != "codex"
+                or not messages.can_send(source, target)):
+            raise SwarmError("peer_not_allowed", "The original host no longer matches this reply")
+    elif source.get("call_id") and (not target or target.get("owner_id") != sender):
         raise SwarmError("peer_not_allowed", "The managed sender cannot address this thread")
     return target
 
@@ -300,6 +314,10 @@ def _dispatch(records, entry, target):
             delivery = hosts.deliver_codex(native, event, records.home, loaded_only=True)
     if delivery:
         return {"state": "submitted", "turn_id": delivery["turn_id"], "error_code": None}
+    if entry.get("topic_parent"):
+        # The original host owns its conversation. Do not adopt it into a child
+        # runner if its live control endpoint is unavailable.
+        raise SwarmError("parent_unavailable", "Open the original Codex host to receive a reply")
 
     text = hosts.result_message(event, records.home)
     # Probe again only after a writer collision. A native refusal starts no turns and
@@ -340,7 +358,7 @@ def _attempt(records, path, entry, target):
     return saved
 
 
-def send(records, workspace, thread_id, prompt, *, request_id, user_approved=False, project_id=None):
+def send(records, workspace, thread_id, prompt, *, request_id, user_approved=False, project_id=None, _topic_parent=None):
     """Send one requested follow-up. The request key identifies the same durable attempt across retries."""
     from .handoff_queue import start
     if not isinstance(prompt, str) or not prompt.strip() or not isinstance(thread_id, str) or not thread_id.strip():
@@ -355,6 +373,8 @@ def send(records, workspace, thread_id, prompt, *, request_id, user_approved=Fal
     if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
         raise SwarmError("invalid_input", "Select a valid native Codex project ID")
     operation = [thread_id, prompt, project_id] if project_id is not None else [thread_id, prompt]
+    if _topic_parent is not None:
+        operation.append({"topic_parent": _topic_parent})
     fingerprint = hashlib.sha256(json.dumps(operation).encode()).hexdigest()
     with platform.bookkeeping_lease(path.with_suffix(".lock")):
         entry = read_json(path)
@@ -373,6 +393,8 @@ def send(records, workspace, thread_id, prompt, *, request_id, user_approved=Fal
                 entry["user_approved"] = True
             if project_id is not None:
                 entry["project_id"] = project_id
+            if _topic_parent is not None:
+                entry["topic_parent"] = _topic_parent
             with thread_lease(records, thread_id):
                 target = _selected(records, entry)
                 entry = _attempt(records, path, entry, target)

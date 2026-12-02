@@ -42,6 +42,8 @@ From source, Desk tries `AUTOSWARM_DESK_PYTHON`, `python`, `py -3` and uv's Pyth
 - **Trigger rules**: create `triggers.json` in Settings and write rules as "when + what", for example a notification naming the conversation when Codex waits for approval, no notification when an external conversation finishes, or asking the private assistant to find out why a conversation failed.
 - **Settings**: English/Chinese, zoom (Ctrl + = / −, ⌘ on macOS), light/dark, keeping process events, the Python interpreter, and a demo space (left from its banner or the top right at any time).
 
+Under **Workspaces**, a project topic groups its linked native conversations and dispatch history. Open a topic to see provider names, conversation IDs and delivery states. A completed new call can show its reply. Select **Use as project topic** on a Desk main conversation with a native ID to associate it after system confirmation.
+
 ## Supported agents
 
 Claude Code, Codex, Cursor, OpenCode, Copilot CLI, Muse, CodeBuddy, Hermes, Nanobot, DeepSeek Harness, Grok Build, Kimi Code, JiuwenSwarm.

@@ -61,8 +61,19 @@ On macOS AutoSwarm also searches for the Codex runtime bundled in the desktop ap
 | `handoff_status` | `receipt_id, project?, provider?` | On the original connection, pass the receipt ID alone. After reconnecting, also supply the original project and target provider. The issuing identity and project permissions are checked again. |
 | `find_codex_threads` | `project, title, cursor?` | Search Codex by title using the original Codex-specific interface. |
 | `continue_codex_thread` | `project, thread_id?, prompt, request_id` | Continue a Codex search result. The ID may be omitted only after a complete, nonempty title search with exactly one match. |
+| `current_topic` | `project?` | Resolve the current chat to its project topic. |
+| `begin_topic` | `title, request_id, project?` | Start a topic with the identified source conversation after permission. |
+| `link_topic_thread` | `provider, thread_id, request_id, project?` | Link an explicitly selected native conversation to that topic. |
+| `route_topic` | `provider, prompt, request_id, context?, project?, project_id?` | Use the existing linked conversation or ask to create one with the first message. |
+| `topic_route_status` | `request_id, project?` | Check a previous request as the same sender. |
 
 All registered providers accept workspace-folder selection and creation, fresh conversations, and handoffs to eligible AutoSwarm-managed sessions. Only Codex supports registration in a native project catalogue through this connector. For desktop runtime discovery, existing session coverage and platform-specific verification, see [desktop agents](desktop-agents.md).
+
+### Returning to the same subject across agents
+
+For example, begin a “Navigation” topic in the Website project's Claude Code chat. Ask Codex to review the menu. The first route can create the corresponding Codex chat with your approval. If you want to use an existing Codex chat, find it and link its exact ID first. A later handoff from that linked Codex chat can resolve “Navigation” without searching for Claude Code by title. A second chat about deployment in the same directory can belong to its own topic. Each provider keeps its native transcript. The recipient sees the outbound task and any background included in the approval.
+
+Automatic selection requires the source's native chat identity or an identifiable AutoSwarm-managed call. A shared MCP process or project path alone cannot identify the open chat. For example, a Claude Desktop Chat connector without that identity can browse and hand off to a user-selected target using the project tools. It cannot automatically join the currently visible Claude Chat to a topic. See [the Skill commands and receipt workflow](../src/autoswarm/assets/references/communication.md#share-a-project-topic).
 
 ## What each provider can find
 

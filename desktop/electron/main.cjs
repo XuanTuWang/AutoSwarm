@@ -545,6 +545,16 @@ app.whenReady().then(async () => {
     }
     return settingsFor(controlHome).binding.controller_id;
   }
+  handle('desk:begin-topic', async (agent, title, workspace) => {
+    const controller = codexControl(), home = controlHome;
+    const owned = frame?.data?.agents?.[agent];
+    if (typeof agent !== 'string' || !owned || owned.owner_id !== controller || isAssistant(owned) ||
+        typeof title !== 'string' || !title.trim() || title.length > 200 ||
+        frame.data.calls[owned.call_id]?.task?.workspace !== workspace) throw Error(i18n.t('请选择这个 Desk 的主会话'));
+    const result = await cli(['desk', 'begin-topic', agent, '--cwd', workspace, '--title=' + title,
+      '--request-id=' + crypto.randomUUID()], '', home, controller);
+    return { topic_id: result.topic_id };
+  });
   handle('desk:codex-project', async () => {
     codexControl();
     const source = generation;

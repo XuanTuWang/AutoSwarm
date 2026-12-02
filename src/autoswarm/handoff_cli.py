@@ -43,6 +43,23 @@ def register(commands):
     fresh.set_defaults(prompt=None)
     progress = operations.add_parser("new-thread-status", help="Read the original conversation creation receipt")
     progress.add_argument("--request-id", required=True)
+    current = operations.add_parser("topic-current", help="Show the topic linked to this conversation")
+    begin = operations.add_parser("topic-begin", help="Start a topic with this conversation after approval")
+    begin.add_argument("--title", required=True)
+    link = operations.add_parser("topic-link", help="Link a selected existing provider conversation after approval")
+    link.add_argument("--thread", required=True, help="Exact native ID from the project search")
+    route = operations.add_parser("topic-route", help="Send work within this topic, creating a target if needed")
+    route.add_argument("--input", required=True, help="UTF-8 task file, or '-' for stdin")
+    route.add_argument("--context", help="Optional background to share with the target conversation")
+    route.add_argument("--project-id", help="Exact native Codex project ID when selecting a Codex project")
+    route.set_defaults(prompt=None)
+    receipt = operations.add_parser("topic-status", help="Inspect an outgoing request from this topic conversation")
+    for item in (current, begin, link, route, receipt):
+        item.add_argument("--cwd", help="Exact project directory, inferred from the calling conversation when available")
+    for item in (begin, link, route, receipt):
+        item.add_argument("--request-id", required=True, help="Stable ID for this operation and its retries")
+    for item in (link, route):
+        item.add_argument("--provider", required=True, choices=tuple(BINARIES))
     for item in (find, send, fresh):
         item.add_argument("--project-id", help="Exact native Codex project ID from the project listing")
     for item in (find, send, status, fresh, progress):
@@ -97,6 +114,23 @@ def dispatch(args, records):
         return result
     if args.handoff_command == "new-project":
         return project_actions.create_project(records, args.parent, args.name, request_id=args.request_id, provider=args.provider)
+    if args.handoff_command.startswith("topic-"):
+        from . import conversation_topics, topic_routes
+        from .cli import prompt_from
+        selection = args.cwd
+        if not selection and args.handoff_command != "topic-begin":
+            selection = conversation_topics.workspace_for_actor(records)
+        workspace = _workspace(records, selection)
+        if args.handoff_command == "topic-current":
+            return conversation_topics.current(records, workspace)
+        if args.handoff_command == "topic-begin":
+            return conversation_topics.begin(records, workspace, args.title, request_id=args.request_id)
+        if args.handoff_command == "topic-link":
+            return conversation_topics.link(records, workspace, args.provider, args.thread, request_id=args.request_id)
+        if args.handoff_command == "topic-route":
+            return topic_routes.route(records, workspace, args.provider, prompt_from(args),
+                                     request_id=args.request_id, context=args.context, project_id=args.project_id)
+        return topic_routes.status(records, workspace, args.request_id)
     workspace = _workspace(records, args.cwd)
     project_id = getattr(args, "project_id", None)
     if project_id and args.provider != "codex":

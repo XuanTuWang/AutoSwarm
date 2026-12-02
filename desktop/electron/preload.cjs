@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('desk', {
   reveal: id => ipcRenderer.invoke('desk:reveal', id),
   native: agentId => ipcRenderer.invoke('desk:native', agentId),
   history: (id, before) => ipcRenderer.invoke('desk:history', id, before),
+  beginTopic: (agent, title, workspace) => ipcRenderer.invoke('desk:begin-topic', agent, title, workspace),
   chooseCodexProject: () => ipcRenderer.invoke('desk:codex-project'),
   findCodexThreads: (cwd, title, cursor) => ipcRenderer.invoke('desk:find-codex', cwd, title, cursor),
   continueCodexThread: (cwd, id, text) => ipcRenderer.invoke('desk:continue-codex', cwd, id, text),

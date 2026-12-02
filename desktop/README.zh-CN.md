@@ -42,6 +42,8 @@ npm run demo                               # 演示数据，不连接真实 Agen
 - **触发规则**：在设置里创建 `triggers.json`，按「什么时候 + 做什么」写规则，例如 Codex 等你批准时弹出写清会话的通知、外部会话完成时不弹通知、会话失败时请私人助理查明原因。
 - **设置**：中文/英文、缩放（Ctrl + = / −，macOS 上用 ⌘）、深浅色、过程记录另存、Python 解释器、演示空间（横幅或右上角可随时退出）。
 
+在**工作区**下打开项目话题，可以看到各 Agent 已关联的原生对话编号和派发状态。通过话题新建的调用完成后，可以在这里阅读回复。在已有原生对话编号的 Desk 主会话上选择**设为项目话题**，经系统确认后即可关联。
+
 ## 支持的 Agent
 
 Claude Code、Codex、Cursor、OpenCode、Copilot CLI、Muse、CodeBuddy、Hermes、Nanobot、DeepSeek Harness、Grok Build、Kimi Code、JiuwenSwarm。
