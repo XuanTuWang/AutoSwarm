@@ -52,13 +52,19 @@ def _same_account(records: Records, controller: str | None) -> None:
                          "reviewer (Codex: request escalated permissions for it); do not disable the sandbox or change its settings.")
 
 
-def start_call(records: Records, provider: str, prompt: str, workspace: str | Path, *, parent: dict | None = None, native_session_id: str | None = None, model: str | None = None, effort: str | None = None, provider_args: list[str] | None = None, previous_call: str | None = None, return_mode: str = "native", delegate_approvals: bool | None = None, controller: str | None = None, name: str | None = None, peers: list[str] | None = None, rules: str | None = None, agent_id: str | None = None, message_only: bool = False, skill: dict | None = None, permission: str | None = None, permissions: dict | None = None, attachments: list[dict] | None = None, include_mentioned_attachments: bool = True, _dispatch_locked: bool = False, _reserved_call_id: str | None = None, title: str | None = None, project_id: str | None = None) -> dict:
+def start_call(records: Records, provider: str, prompt: str, workspace: str | Path, *, parent: dict | None = None, native_session_id: str | None = None, model: str | None = None, effort: str | None = None, provider_args: list[str] | None = None, previous_call: str | None = None, return_mode: str = "native", delegate_approvals: bool | None = None, controller: str | None = None, name: str | None = None, peers: list[str] | None = None, rules: str | None = None, agent_id: str | None = None, message_only: bool = False, skill: dict | None = None, permission: str | None = None, permissions: dict | None = None, attachments: list[dict] | None = None, include_mentioned_attachments: bool = True, _dispatch_locked: bool = False, _reserved_call_id: str | None = None, title: str | None = None, project_id: str | None = None, codex_route: dict | None = None) -> dict:
     provider = canonical(provider)
     directory_path = Path(workspace).expanduser().resolve()
     if not directory_path.is_dir():
         raise SwarmError("workspace_not_found", f"Workspace is not a directory: {directory_path}")
     call_id = _reserved_call_id or "call_" + uuid.uuid4().hex
     task = {"call_id": call_id, "provider": provider, "prompt": prompt, "workspace": str(directory_path), "parent": parent, "native_session_id": native_session_id, "model": model, "provider_args": provider_args or [], "previous_call": previous_call, "return_mode": return_mode, "created_at": now()}
+    if codex_route is not None:
+        if (provider != "codex" or native_session_id is not None or not isinstance(codex_route, dict)
+                or codex_route.get("destination") not in ("main", "side", "fork")
+                or not isinstance(codex_route.get("parent_thread_id"), str) or not codex_route["parent_thread_id"]):
+            raise SwarmError("invalid_input", "Select a Codex parent thread and delivery destination")
+        task["codex_route"] = codex_route
     if project_id is not None:
         if provider != "codex" or native_session_id is not None:
             raise SwarmError("invalid_input", "Select a Codex project ID only when starting a new Codex conversation")

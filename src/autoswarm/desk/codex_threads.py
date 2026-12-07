@@ -5,7 +5,7 @@ from pathlib import Path
 from autoswarm import __version__
 from autoswarm.models import _Lines, _rpc
 from autoswarm.providers import invocation
-from autoswarm.records import SwarmError
+from autoswarm.records import SwarmError, read_json
 
 
 def _workspaces(workspace):
@@ -54,12 +54,34 @@ def _metadata(item, workspace, title_term, thread_id):
             "updated_at": timestamp if type(timestamp) is int else None}
 
 
+def _created_threads(records, workspace, project_id):
+    """An exec thread is eligible only when its native ID belongs to a verified local creation."""
+    from autoswarm import project_actions
+    created = set()
+    for path in (records.home / "project-actions").glob("*/*.json"):
+        try:
+            row = read_json(path)
+            if (not isinstance(row, dict) or row.get("action") != "create_thread" or row.get("provider") != "codex"
+                    or row.get("workspace") != str(workspace) or row.get("sender") != path.parent.name
+                    or (project_id and row.get("project_id") not in (None, project_id))
+                    or path != project_actions._receipt(records, row["sender"], row["request_id"])
+                    or row.get("workspace_identity") != list(project_actions._directory_id(workspace))):
+                continue
+            # The creation view checks controller, provider and workspace against the call.
+            thread = project_actions._thread_view(records, row).get("thread_id")
+            if isinstance(thread, str):
+                created.add(thread)
+        except (OSError, SwarmError, ValueError, TypeError, KeyError):
+            continue
+    return created
+
+
 def _page(records, selected, title, cursor, thread_id=None, project_id=None):
     workspace, cwd_filter = _workspaces(selected)
     command = invocation({"provider": "codex"}, records.config())
     # An empty provider list also includes this account's threads from a previous model provider.
     params = {"currentAccountOnly": True, "archived": False, "cwd": cwd_filter, "modelProviders": [],
-              "sortKey": "updated_at", "limit": 50}
+              "sortKey": "updated_at", "limit": 50, "sourceKinds": ["cli", "vscode", "appServer", "exec"]}
     # Native searchTerm can discard case variants before our literal casefold match.
     try:
         with _Lines(command) as lines:
@@ -75,6 +97,7 @@ def _page(records, selected, title, cursor, thread_id=None, project_id=None):
             seen = set()
             request_id = 2
             title_term = title.casefold()
+            created = None
             while True:
                 if cursor is not None:
                     seen.add(cursor)
@@ -85,9 +108,17 @@ def _page(records, selected, title, cursor, thread_id=None, project_id=None):
                 cursor = result.get("nextCursor")
                 if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen):
                     raise SwarmError("invalid_thread_list", "Codex returned an invalid pagination cursor")
-                rows = [row for item in result["data"]
-                        if (not project_id or (isinstance(item, dict) and item.get("projectId") == project_id))
-                        and (row := _metadata(item, workspace, title_term, thread_id))]
+                rows = []
+                for item in result["data"]:
+                    row = _metadata(item, workspace, title_term, thread_id)
+                    if not row or (project_id and item.get("projectId") != project_id):
+                        continue
+                    if item.get("source") == "exec":
+                        if created is None:
+                            created = _created_threads(records, workspace, project_id)
+                        if row["id"] not in created:
+                            continue
+                    rows.append(row)
                 if rows or cursor is None:
                     return {"threads": rows, "next_cursor": cursor}
                 request_id += 1

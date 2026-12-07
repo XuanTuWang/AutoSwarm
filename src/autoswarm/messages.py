@@ -29,6 +29,13 @@ def agent(records, agent_id):
     return value
 
 
+def borrows_thread(task, native_id):
+    """Sending to someone else's existing thread must not register a second native owner."""
+    route = task.get("codex_route") or {}
+    return bool(native_id and (route.get("reuse_thread_id") == native_id or
+                               (route.get("borrowed_parent") and route.get("parent_thread_id") == native_id)))
+
+
 def running_agent(records, parent):
     """The AutoSwarm conversation currently running this native session, if any.
 
@@ -46,7 +53,8 @@ def running_agent(records, parent):
     if not session:
         return None
     for directory, task in records.calls(skip_unreadable=True):
-        if task.get("provider") != host or (directory / "result.json").exists():
+        if (task.get("provider") != host or (directory / "result.json").exists()
+                or borrows_thread(task, session)):
             continue
         handle = read_json(directory / "handle.json") or {}
         if session in (handle.get("native_session_id"), task.get("native_session_id")) and platform.running(handle):

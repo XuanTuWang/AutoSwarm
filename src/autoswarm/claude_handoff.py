@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -60,14 +61,27 @@ TOOLS = {t["name"]: t for t in (
           ["project", "prompt", "request_id"]),
     _tool("handoff_status", "Read a delivery receipt. After reconnecting, also supply its project and target provider.",
           {"receipt_id": "The retained receipt ID.", "project": PROJECT, "provider": PROVIDER}, ["receipt_id"]),
-    _tool("find_threads", "Find eligible project conversations. Omit title to include untitled sessions. Inspect history_coverage and can_continue before sending.",
+    _tool("withdraw_handoff", "Ask permission to withdraw a waiting Codex handoff before delivery.",
+          {"receipt_id": "The original handoff receipt.", "project": PROJECT, "provider": "Codex only."},
+          ["receipt_id", "project", "provider"]),
+    _tool("find_threads", "Find eligible project conversations, including untitled ones. Codex rows report busy and owner; recheck at handoff.",
           {"provider": PROVIDER, "project": PROJECT, "project_id": "Optional native Codex project ID.", "title": "Title substring.", "cursor": "The next cursor from this search."},
           ["provider", "project"]),
-    _tool("continue_thread", "Hand work to an explicitly selected native conversation returned by find_threads.",
+    _tool("continue_thread", "Hand work to a selected conversation. On Codex, auto uses the main thread if free and a side thread if busy.",
           {"provider": PROVIDER, "project": PROJECT, "project_id": "Use the same native project ID as in the search.", "thread_id": "Exact ID selected from this provider's project results.",
+           "destination": "Codex only: auto (default), main (return busy if occupied), side (attached; independent fork if unavailable), or fork (new sidebar conversation).",
            "prompt": "The requested follow-up.", "request_id": "A stable ID for this handoff, reused only for identical retries."},
           ["provider", "project", "thread_id", "prompt", "request_id"]),
 )}
+TOOLS["continue_thread"]["inputSchema"]["properties"]["destination"]["enum"] = ["auto", "main", "side", "fork"]
+TOOLS["withdraw_handoff"]["inputSchema"]["properties"]["provider"]["enum"] = ["codex"]
+
+_DESTINATION_TEXT = {
+    "main": "Main conversation", "side": "Attached conversation; independent fork if attachment is unavailable",
+    "fork": "New independent fork",
+}
+_OWNER_TEXT = {"chatgpt_app": "ChatGPT App", "autoswarm": "AutoSwarm", "other": "Another process",
+               "unknown": "Unknown", "none": "No writer"}
 
 
 class ToolError(Exception):
@@ -122,6 +136,9 @@ def _projects(records, projects, roots):
 
 
 class Connection:
+    def handoff_source_host(self):
+        return None
+
     def __init__(self, records, projects, roots=()):
         self.records = records
         self.projects, self.roots = _projects(records, projects, roots)
@@ -214,7 +231,7 @@ class Connection:
                 raise ToolError("The created project is unavailable.")
             self.discovered[path] = path.stat()
             return result
-        if name == "handoff_status":
+        if name in {"handoff_status", "withdraw_handoff"}:
             receipt_id = args["receipt_id"]
             scope = self.receipts.get(receipt_id)
             if "project" in args or "provider" in args:
@@ -229,7 +246,17 @@ class Connection:
             project, provider = scope
             self.project(project)
             if provider == "codex":
-                return _receipt(handoff.status(self.records, receipt_id, workspace=project))
+                host = self.handoff_source_host()
+                scope_args = {"workspace": project}
+                if host is not None:
+                    scope_args["source_host"] = host
+                if name == "withdraw_handoff":
+                    project_consent.confirm("withdraw_handoff", project=project, provider=provider, receipt_id=receipt_id)
+                    self.project(project)
+                    return _receipt(handoff.withdraw(self.records, receipt_id, **scope_args))
+                return _receipt(handoff.status(self.records, receipt_id, **scope_args))
+            if name == "withdraw_handoff":
+                raise ToolError("Withdrawal is supported for Codex handoffs only.")
             return _receipt(managed_handoff.status(self.records, receipt_id, workspace=project, provider=provider))
 
         project = self.project(args["project"])
@@ -262,6 +289,9 @@ class Connection:
                 page = managed_handoff.find(self.records, project, title, cursor=cursor, provider=provider)
             rows = [{k: row[k] for k in ("id", "title", "workspace", "updated_at", "can_continue") if k in row} for row in page["threads"]
                     if row["workspace"] == project]
+            if name == "find_threads" and provider == "codex":
+                for row in rows:
+                    row.update(handoff.writer_status(self.records, row["id"]))
             search["read_only"].update(row["id"] for row in rows if row.get("can_continue") is False)
             search["ids"].update((row["id"], row["title"]) for row in rows)
             search["cursor"] = page["next_cursor"]
@@ -283,11 +313,30 @@ class Connection:
             raise ToolError("Select one exact thread_id returned by this project's search.")
         if thread_id in search["read_only"]:
             raise SwarmError("native_thread_read_only", "Open this conversation in its original app to continue it")
-        project_consent.confirm("continue_thread", project=project, provider=provider, thread_id=thread_id,
-                                title=search["ids"][thread_id], prompt=args["prompt"], **selection)
+        send_options = {}
+        consent_options = {}
+        observed_busy = False
+        if "destination" in args and provider != "codex":
+            raise ToolError("Only Codex supports a handoff destination.")
+        if name == "continue_thread" and provider == "codex":
+            destination = args.get("destination", "auto")
+            if destination not in {"auto", "main", "side", "fork"}:
+                raise ToolError("Choose auto, main, side or fork.")
+            plan = handoff.route_plan(self.records, thread_id, destination)
+            consent_options = {"destination": _DESTINATION_TEXT[plan["destination"]], "writer": _OWNER_TEXT[plan["owner"]]}
+            send_options = {"destination": destination, "approved_destination": plan["destination"],
+                            "title": search["ids"][thread_id], "source_host": self.handoff_source_host()}
+            if destination == "main" and plan["busy"] is True:
+                # Only record this observation. Even if the writer leaves, nothing was authorized to run.
+                observed_busy = True
+                send_options["_observed_busy"] = plan["owner"]
+        if not observed_busy:
+            project_consent.confirm("continue_thread", project=project, provider=provider, thread_id=thread_id,
+                                    title=search["ids"][thread_id], prompt=args["prompt"], **selection, **consent_options)
         self.project(project)
         if provider == "codex":
-            issued = handoff.send(self.records, project, thread_id, args["prompt"], request_id=args["request_id"], user_approved=True, **selection)
+            issued = handoff.send(self.records, project, thread_id, args["prompt"], request_id=args["request_id"],
+                                  user_approved=not observed_busy, **selection, **send_options)
         else:
             issued = managed_handoff.send(self.records, project, thread_id, args["prompt"], request_id=args["request_id"], provider=provider, user_approved=True)
         result = _receipt(issued)
@@ -372,6 +421,7 @@ def _safe_error(code):
             "native_auth_required": "Sign in to the selected provider, then retry.",
             "handoff_request_conflict": "This request ID already identifies a different handoff.",
             "handoff_not_found": "The handoff receipt is unavailable.",
+            "handoff_not_withdrawable": "This handoff was already dispatched or its delivery is uncertain; it cannot be withdrawn.",
             "handoff_workspace_mismatch": "The caller belongs to a different project.",
             "peer_not_allowed": "The calling agent is not authorized to address this thread.",
             "topic_identity_unavailable": "This client does not identify its current chat. Select a target via find_threads or use a linked native chat.",
@@ -399,15 +449,35 @@ def _receipt(value):
     result = {"receipt_id": receipt_id}
     delivery = value.get("delivery") or {}
     state = delivery.get("state")
-    if state not in {"queued", "pending", "submitted", "completed", "not_sent", "unknown", "expired"}:
+    if state not in {"queued", "pending", "submitted", "completed", "not_sent", "unknown", "expired",
+                     "busy", "failed", "needs_approval"}:
         raise ToolError("The handoff service returned an unrecognized delivery state.")
     result["delivery"] = {"state": state}
     if type(delivery.get("continued")) is bool:
         result["delivery"]["continued"] = delivery["continued"]
     if delivery.get("error_code") in {"native_delivery_uncertain", "native_turn_active", "native_session_busy", "session_busy", "handoff_expired",
                                      "native_session_mismatch", "provider_unavailable", "parent_unavailable", "handoff_workspace_mismatch",
-                                     "native_resume_rejected_before_prompt", "native_resume_retry_limit"}:
+                                     "native_resume_rejected_before_prompt", "native_resume_retry_limit", "withdrawn"}:
         result["delivery"]["error_code"] = delivery["error_code"]
+    if "parent_thread_id" in value or value.get("destination") in _DESTINATION_TEXT:
+        destination = value.get("destination")
+        if destination is None or destination in _DESTINATION_TEXT:
+            result["destination"] = destination
+        for key in ("thread_id", "parent_thread_id", "title", "turn_id"):
+            if key in value and (isinstance(value[key], str) or value[key] is None):
+                result[key] = value[key]
+        if value.get("owner") in _OWNER_TEXT:
+            result["owner"] = value["owner"]
+        fallback = value.get("fallback_reason")
+        if isinstance(fallback, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", fallback):
+            result["fallback_reason"] = fallback
+        code = delivery.get("error_code")
+        if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
+            result["delivery"]["error_code"] = code
+        if state == "needs_approval":
+            public = ("kind", "call_id", "request_id", "native_request", "scopes", "response_format", "user_required")
+            result["approvals"] = [{k: approval[k] for k in public if k in approval}
+                                   for approval in value.get("approvals", []) if isinstance(approval, dict)]
     if state == "queued" and type(value.get("expires_at")) is int:
         result["expires_at"] = value["expires_at"]
     return result

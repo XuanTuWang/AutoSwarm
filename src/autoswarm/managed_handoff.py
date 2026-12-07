@@ -48,7 +48,7 @@ def _bindings(records, scope, provider, source):
         result = read_json(directory / "result.json", {}) or {}
         handle = read_json(directory / "handle.json", {}) or {}
         ids = {s for record in (task, handle, result)
-               if isinstance(s := record.get("native_session_id"), str) and s}
+               if isinstance(s := record.get("native_session_id"), str) and s and not messages.borrows_thread(task, s)}
         for native_id in ids:
             claimed.setdefault(native_id, set()).add(agent_id)
         if len(ids) != 1 or not task.get("workspace") or str(Path(task["workspace"]).resolve()) != scope:

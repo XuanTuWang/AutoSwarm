@@ -80,6 +80,7 @@ class ProjectEntryTests(unittest.TestCase):
         self.consent.assert_called_once()
 
     def test_native_project_search_cannot_continue_through_another_project_with_the_same_folder(self):
+        self.enter(patch.object(mcp.handoff, "writer_status", return_value={"busy": False, "owner": "none"}))
         args = {"project": str(self.site), "provider": "codex", "project_id": "one"}
         self.client.call("list_projects", {})
         with patch.object(mcp.codex_threads, "find_for_caller", return_value={"threads": [
@@ -92,7 +93,8 @@ class ProjectEntryTests(unittest.TestCase):
             sender.assert_not_called()
             self.client.call("continue_thread", follow)
             sender.assert_called_once_with(self.records, str(self.site), "a", "follow", request_id="r",
-                                           user_approved=True, project_id="one")
+                                           user_approved=True, project_id="one", destination="auto",
+                                           approved_destination="main", title="My thread", source_host=None)
 
     @unittest.skipUnless(os.mkdir in os.supports_dir_fd, "Requires directory-relative creation")
     def test_named_desktop_providers_use_directory_projects_with_separate_consent(self):

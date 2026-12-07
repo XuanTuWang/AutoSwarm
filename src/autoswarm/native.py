@@ -56,6 +56,9 @@ class Native:
         self.finished = threading.Event()
         self.adapter = None
         self.initial_messages = []
+        self.route_turn_started = False
+        self.route_options = {}
+        self.route_completion = None
         if task["provider"] in ACP_PROVIDERS or task.get("native_transport") == "acp":
             from .acp import ACP
             self.adapter = ACP(self)
@@ -132,6 +135,11 @@ class Native:
             if failure:
                 failure(error)
                 return
+            if self.task.get("codex_route") and isinstance(error.get("data"), dict):
+                from .codex_route_native import error_code
+                native_code = error_code(error["data"])
+                if native_code:
+                    raise SwarmError(native_code, "Codex rejected the routed request")
             if self.task["provider"] == "cursor" and error.get("code") == -32000:
                 # Cursor already consumes cached credentials at startup. Its advertised
                 # cursor_login method can open a browser when no credentials are available.
@@ -207,19 +215,29 @@ class Native:
                 # It does not take images: it has their paths in the text, like any other file.
                 self.progress(self.phase, images_as_paths=True)
         elif self.task["provider"] == "codex":
-            options = self.task.get("native_options", {})
+            routed = self.task.get("codex_route")
+            options = self.route_options if routed else self.task.get("native_options", {})
             mention, self.mention = getattr(self, "mention", None), None
             # Codex reads a local image itself (as its -i option does) and keeps it in the session.
             local_images = [{"type": "localImage", "path": item["path"]} for item in images]
             def accepted(value):
                 self.turn_id = value["turn"]["id"]
                 self.progress(self.phase, native_turn_id=self.turn_id)
+                if self.route_completion:
+                    completed, self.route_completion = self.route_completion, None
+                    self.codex(completed)
                 if codex_mail:
                     from .messages import receipt
                     for message in codex_mail:
                         receipt(self.broker.records, message, "submitted", mechanism=mechanism,
                                 call_id=self.task["call_id"], turn_id=self.turn_id)
-            self.request("turn/start", {"threadId": self.output.session_id, "input": [{"type": "text", "text": text}, *local_images, *([mention] if mention else [])], **{key: options[key] for key in ("model", "effort") if key in options}}, accepted)
+            params = {"threadId": self.output.session_id, "input": [{"type": "text", "text": text}, *local_images, *([mention] if mention else [])],
+                      **{key: options[key] for key in ("model", "effort") if key in options}}
+            if routed and not self.route_turn_started:
+                from .routed_handoff import begin_turn
+                begin_turn(self.broker.records, self.task["call_id"])
+                self.route_turn_started = True
+            self.request("turn/start", params, accepted)
         elif self.task["provider"] == "claude-code":
             content = [{"type": "text", "text": text}, *({"type": "image", "source": {"type": "base64", "media_type": item["mime"], "data": data(item)}} for item in images)] if images else text
             self.send({"type": "user", "session_id": self.output.session_id or "", "message": {"role": "user", "content": content}, "parent_tool_use_id": None})
@@ -306,6 +324,10 @@ class Native:
         elif self.task["provider"] == "codex":
             def initialized(_):
                 self.send({"method": "initialized", "params": {}})
+                if self.task.get("codex_route"):
+                    from .codex_route_native import CodexRoute
+                    CodexRoute(self).start()
+                    return
                 options = {"cwd": self.task["workspace"], **{key: value for key, value in self.task.get("native_options", {}).items() if key != "effort"}}
                 if self.task.get("project_id"):
                     options["projectId"] = self.task["project_id"]
@@ -334,7 +356,7 @@ class Native:
                     send_first()
 
             initialization = {"clientInfo": {"name": "autoswarm-child", "version": __version__}}
-            if self.task.get("project_id"):
+            if self.task.get("project_id") or self.task.get("codex_route"):
                 initialization["capabilities"] = {"experimentalApi": True}
             self.request("initialize", initialization, initialized)
         elif self.task["provider"] == "claude-code":
@@ -380,7 +402,8 @@ class Native:
         if not method and event.get("id") in self.callbacks:
             self.rpc_response(event)
         elif method == "turn/started" and params.get("threadId") == self.output.session_id:
-            self.turn_id = params.get("turn", {}).get("id")
+            if not self.task.get("codex_route"):
+                self.turn_id = params.get("turn", {}).get("id")
         elif method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"}:
             if params.get("threadId") != self.output.session_id:
                 self.unknown(event)
@@ -427,9 +450,17 @@ class Native:
             if params.get("threadId") != self.output.session_id:
                 return
             turn = params.get("turn", {})
+            if self.task.get("codex_route") and (not self.turn_id or turn.get("id") != self.turn_id):
+                if self.route_turn_started and not self.turn_id:
+                    # Bind an early terminal notification to the actual turn/start ACK.
+                    self.route_completion = event
+                return
             self.output.terminal = True
             self.output.cancelled = turn.get("status") == "interrupted"
             self.output.error = None if turn.get("status") == "completed" else str(turn.get("error") or turn.get("status"))
+            if self.output.error and isinstance(turn.get("error"), dict):
+                from .codex_route_native import error_code
+                self.output.error_code = error_code(turn["error"]) or self.output.error_code
             self.finish_turn()
         elif method and "id" in event:
             self.unknown(event)

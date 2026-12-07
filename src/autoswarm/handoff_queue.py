@@ -55,6 +55,9 @@ def start(records, sender, receipt, bucket="handoffs"):
 def _step(records, path):
     with platform.bookkeeping_lease(path.with_suffix(".lock")):
         entry = read_json(path)
+        if entry and "requested_destination" in entry:
+            from . import routed_handoff
+            return entry["state"] in routed_handoff.ACTIVE and routed_handoff.refresh(records, path, entry)
         if not entry or entry.get("state") not in {"queued", "pending"}:
             return False
         if entry["state"] == "pending":

@@ -173,3 +173,79 @@ class ClaudeHandoffTests(unittest.TestCase):
             lookup.assert_not_called()
             self.assertEqual(self.call("handoff_status", query), receipt)
             lookup.assert_called_once_with(self.records, "saved", workspace=str(self.one), provider="dsh")
+
+    def test_route_selection_is_bound_to_search_and_exact_destination_shown(self):
+        args = {"project": str(self.one), "provider": "codex"}
+        follow = {**args, "thread_id": "a", "prompt": "follow", "request_id": "r", "destination": "auto"}
+        writer = {"busy": True, "owner": "chatgpt_app"}
+        with patch.object(mcp.codex_threads, "find", return_value=self.page("a")), \
+                patch.object(mcp.handoff, "writer_status", return_value=writer), \
+                patch.object(mcp.handoff, "route_plan", return_value={**writer, "destination": "side"}) as plan, \
+                patch.object(mcp.handoff, "send", return_value={"receipt_id": "r", "delivery": {"state": "pending"}}) as send:
+            self.call("continue_thread", follow, error=True)
+            self.assertEqual(self.call("find_threads", args)["threads"][0]["owner"], "chatgpt_app")
+            self.call("continue_thread", {**follow, "destination": "invalid"}, error=True)
+            plan.assert_not_called()
+            self.call("continue_thread", follow)
+            self.assertEqual(plan.call_args.args, (self.records, "a", "auto"))
+            self.assertIn("fork", self.consent.call_args.kwargs["destination"])
+            self.assertEqual(self.consent.call_args.kwargs["writer"], "ChatGPT App")
+            self.assertEqual(send.call_args.kwargs["approved_destination"], "side")
+
+    def test_routed_receipt_projects_metadata_and_current_native_requests(self):
+        self.assertEqual(mcp._receipt({"receipt_id": "r", "destination": "fork", "owner": "autoswarm",
+            "thread_id": "child", "parent_thread_id": "parent", "title": "Review",
+            "fallback_reason": "parent_busy", "delivery": {"state": "failed", "error_code": "usage_limit_exceeded"}}),
+            {"receipt_id": "r", "destination": "fork", "owner": "autoswarm", "thread_id": "child",
+             "parent_thread_id": "parent", "title": "Review", "fallback_reason": "parent_busy",
+             "delivery": {"state": "failed", "error_code": "usage_limit_exceeded"}})
+        question = {"kind": "interaction_required", "call_id": "call", "request_id": "req", "native_request": {"question": "Which?"}}
+        result = mcp._receipt({"receipt_id": "r", "destination": "side", "delivery": {"state": "needs_approval"},
+                               "approvals": [{**question, "request_file": "/private/path"}]})
+        self.assertEqual(result["approvals"], [question])
+        busy = {"receipt_id": "r", "parent_thread_id": "parent", "thread_id": None, "title": None,
+                "destination": None, "owner": "chatgpt_app", "delivery": {"state": "busy", "error_code": "native_session_busy"}}
+        self.assertEqual(mcp._receipt(busy), busy)
+
+    def test_main_busy_returns_observation_without_a_send_confirmation(self):
+        args = {"project": str(self.one), "provider": "codex"}
+        writer = {"busy": True, "owner": "chatgpt_app"}
+        busy = {"receipt_id": "r", "parent_thread_id": "a", "thread_id": None, "destination": None,
+                "owner": "chatgpt_app", "delivery": {"state": "busy", "error_code": "native_session_busy"}}
+        with patch.object(mcp.codex_threads, "find", return_value=self.page("a")), \
+                patch.object(mcp.handoff, "writer_status", return_value=writer), \
+                patch.object(mcp.handoff, "send", return_value=busy) as send:
+            self.call("find_threads", args)
+            self.consent.reset_mock()
+            result = self.call("continue_thread", {**args, "destination": "main", "request_id": "r",
+                                                   "thread_id": "a", "prompt": "follow"})
+            self.assertEqual(result, busy)
+            self.consent.assert_not_called()
+            send.assert_called_once_with(self.records, str(self.one), "a", "follow", request_id="r",
+                                         destination="main", approved_destination="main", title="summary",
+                                         source_host=None, user_approved=False, _observed_busy="chatgpt_app")
+
+    def test_withdraw_only_codex_and_only_after_its_own_consent(self):
+        args = {"receipt_id": "r", "project": str(self.one), "provider": "codex"}
+        with patch.object(mcp.handoff, "withdraw", return_value={"receipt_id": "r", "delivery": {
+                "state": "not_sent", "error_code": "withdrawn"}}) as withdraw:
+            self.call("withdraw_handoff", {**args, "provider": "dsh"}, error=True)
+            self.consent.assert_not_called()
+            self.consent.side_effect = SwarmError("consent_denied", "denied")
+            self.call("withdraw_handoff", args, error=True)
+            withdraw.assert_not_called()
+            self.consent.side_effect = None
+            self.assertEqual(self.call("withdraw_handoff", args)["delivery"]["error_code"], "withdrawn")
+            self.assertEqual(self.consent.call_args.args, ("withdraw_handoff",))
+            withdraw.assert_called_once_with(self.records, "r", workspace=str(self.one))
+
+    def test_codex_receipt_lookups_forward_the_same_source_host_as_delivery(self):
+        args = {"receipt_id": "r", "project": str(self.one), "provider": "codex"}
+        result = {"receipt_id": "r", "delivery": {"state": "not_sent", "error_code": "withdrawn"}}
+        with patch.object(self.client, "handoff_source_host", return_value="dsh"), \
+                patch.object(mcp.handoff, "status", return_value=result) as status, \
+                patch.object(mcp.handoff, "withdraw", return_value=result) as withdraw:
+            self.call("handoff_status", args)
+            self.call("withdraw_handoff", args)
+            for lookup in (status, withdraw):
+                lookup.assert_called_once_with(self.records, "r", workspace=str(self.one), source_host="dsh")

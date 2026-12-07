@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import engine, hosts, messages, platform
+from .codex_writer import writer_status
 from .records import SwarmError, read_json, write_json
 
 
@@ -32,6 +33,8 @@ def recipient(records, controller, workspace, thread_id):
         if agent.get("call_id"):
             try:
                 directory, task = records.require(agent["call_id"])
+                if messages.borrows_thread(task, thread_id):
+                    continue  # An addressed turn never takes ownership of its original desktop.
                 if task.get("provider") != "codex":
                     if bound:
                         raise SwarmError("codex_binding_mismatch", "The selected Codex binding now belongs to another provider")
@@ -62,7 +65,8 @@ def recipient(records, controller, workspace, thread_id):
     # Older calls can predate agent.json. Their native threads are still managed;
     # a project search cannot take ownership of them just because that index is absent.
     for directory, task in records.calls(skip_unreadable=True):
-        if task.get("provider") != "codex" or task.get("agent_id", directory.name) in retained:
+        if (task.get("provider") != "codex" or task.get("agent_id", directory.name) in retained
+                or messages.borrows_thread(task, thread_id)):
             continue
         native = task.get("native_session_id")
         if not native:
@@ -97,7 +101,7 @@ def _native_sender(records, binding):
     current = set()
     try:
         for directory, task in records.calls():
-            if task.get("provider") != provider:
+            if task.get("provider") != provider or messages.borrows_thread(task, native):
                 continue
             handle = read_json(directory / "handle.json") or {}
             result = read_json(directory / "result.json") or {}
@@ -225,6 +229,9 @@ def native_turn_state(entry, info):
 
 
 def _view(records, entry):
+    if "requested_destination" in entry:
+        from .routed_handoff import view
+        return view(records, entry)
     value = {key: entry[key] for key in ("receipt_id", "thread_id", "call_id", "turn_id", "state") if key in entry}
     reason = entry.get("error_code")
     if entry["state"] in {"pending", "submitted"} and entry.get("call_id"):
@@ -242,16 +249,50 @@ def _view(records, entry):
     return value
 
 
-def status(records, receipt_id, *, workspace):
-    """Inspect an existing receipt without dispatching or displaying conversation content."""
+def _receipt_path(records, receipt_id, workspace, source_host):
     if not isinstance(receipt_id, str) or not re.fullmatch(r"handoff_[a-f0-9]{32}", receipt_id):
         raise SwarmError("handoff_not_found", "Unknown handoff receipt")
     scope = _scope(workspace)
     sender, _ = _source(records, scope, create=False)
-    entry = read_json(records.home / "handoffs" / sender["agent_id"] / (receipt_id + ".json"))
-    if not entry or entry.get("workspace") != scope:
+    path = records.home / "handoffs" / sender["agent_id"] / (receipt_id + ".json")
+    entry = read_json(path)
+    if (not entry or entry.get("workspace") != scope
+            or (entry.get("scoped_host") and entry["scoped_host"] != source_host)):
         raise SwarmError("handoff_not_found", "Unknown handoff receipt")
-    return _view(records, entry)
+    return path
+
+
+def status(records, receipt_id, *, workspace, source_host=None):
+    """Inspect one sender-scoped receipt; polling never replays a turn."""
+    path = _receipt_path(records, receipt_id, workspace, source_host)
+    return _view(records, read_json(path))
+
+
+def withdraw(records, receipt_id, *, workspace, source_host=None):
+    from . import routed_handoff
+    path = _receipt_path(records, receipt_id, workspace, source_host)
+    with platform.bookkeeping_lease(path.with_suffix(".lock")):
+        entry = read_json(path)
+        if entry.get("error_code") == "withdrawn":
+            return _view(records, entry)
+        if "requested_destination" in entry:
+            routed_handoff.withdraw_pending(records, entry)
+        elif (entry["state"] != "queued" and not
+              (entry["state"] == "pending" and _call_state(records, entry)["state"] == "queued")):
+            raise SwarmError("handoff_not_withdrawable", "Only an unsent handoff can be withdrawn")
+        entry.update(state="not_sent", error_code="withdrawn")
+        entry.pop("prompt", None)
+        write_json(path, entry)
+        return _view(records, entry)
+
+
+def route_plan(records, thread_id, destination):
+    if destination not in ("auto", "main", "side", "fork"):
+        raise SwarmError("invalid_input", "Choose auto, main, side or fork")
+    writer = writer_status(records, thread_id)
+    if destination == "auto":
+        destination = "main" if writer["busy"] is False else "side"
+    return {**writer, "destination": destination}
 
 
 def _selected(records, entry):
@@ -290,7 +331,7 @@ def _dispatch(records, entry, target):
         return {"state": "expired", "error_code": "handoff_expired"}
     for path in (records.home / "handoffs" / sender).glob("handoff_*.json"):
         previous = read_json(path) or {}
-        if (previous.get("thread_id") == thread_id and previous.get("state") in {"queued", "pending"}
+        if ("requested_destination" not in previous and previous.get("thread_id") == thread_id and previous.get("state") in {"queued", "pending"}
                 and previous.get("enqueued_at", 0) < entry["enqueued_at"] and previous.get("expires_at", 0) > time.time()):
             raise SwarmError("handoff_waiting", "An earlier follow-up is waiting for this thread")
     event = {"kind": "project_handoff", "from": f"{entry['sender_label']} ({sender})", "content": entry["prompt"],
@@ -358,23 +399,40 @@ def _attempt(records, path, entry, target):
     return saved
 
 
-def send(records, workspace, thread_id, prompt, *, request_id, user_approved=False, project_id=None, _topic_parent=None):
+def send(records, workspace, thread_id, prompt, *, request_id, user_approved=False, project_id=None,
+         _topic_parent=None, destination=None, approved_destination=None, title=None, source_host=None,
+         _observed_busy=None):
     """Send one requested follow-up. The request key identifies the same durable attempt across retries."""
     from .handoff_queue import start
     if not isinstance(prompt, str) or not prompt.strip() or not isinstance(thread_id, str) or not thread_id.strip():
         raise SwarmError("invalid_input", "Provide the selected thread ID and a nonempty follow-up")
     if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
         raise SwarmError("invalid_input", "Supply a stable request ID of at most 200 characters")
+    if _observed_busy is not None and (destination != "main" or _observed_busy not in
+                                       ("chatgpt_app", "autoswarm", "other", "unknown")):
+        raise SwarmError("invalid_input", "A busy observation can only record a refused main-thread send")
     scope = _scope(workspace)
     source, label = _source(records, scope)
     sender = source["agent_id"]
-    receipt_id = "handoff_" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([scope, sender, request_id])).hex
-    path = records.home / "handoffs" / sender / (receipt_id + ".json")
+    address = [scope, sender, request_id]
+    folder = records.home / "handoffs" / sender
+    receipt_id = "handoff_" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(address)).hex
+    path = folder / (receipt_id + ".json")
+    scoped_host = None
+    if (destination is not None and source.get("source") == "project_mcp"
+            and source_host in ("claude-code", "dsh", "codex")):
+        scoped_host = source_host
+        # Existing pre-upgrade receipts retain their address and cannot trigger a second send.
+        if not path.exists() or "requested_destination" in (read_json(path) or {}):
+            receipt_id = "handoff_" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([*address, scoped_host])).hex
+            path = folder / (receipt_id + ".json")
     if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
         raise SwarmError("invalid_input", "Select a valid native Codex project ID")
     operation = [thread_id, prompt, project_id] if project_id is not None else [thread_id, prompt]
     if _topic_parent is not None:
         operation.append({"topic_parent": _topic_parent})
+    if destination is not None and destination != "auto":
+        operation.append({"destination": destination})
     fingerprint = hashlib.sha256(json.dumps(operation).encode()).hexdigest()
     with platform.bookkeeping_lease(path.with_suffix(".lock")):
         entry = read_json(path)
@@ -393,14 +451,24 @@ def send(records, workspace, thread_id, prompt, *, request_id, user_approved=Fal
                 entry["user_approved"] = True
             if project_id is not None:
                 entry["project_id"] = project_id
+            if scoped_host:
+                entry["scoped_host"] = scoped_host
             if _topic_parent is not None:
                 entry["topic_parent"] = _topic_parent
             with thread_lease(records, thread_id):
                 target = _selected(records, entry)
-                entry = _attempt(records, path, entry, target)
-    if entry["state"] in {"pending", "queued"}:
+                if destination is None:
+                    entry = _attempt(records, path, entry, target)
+                else:
+                    from . import routed_handoff
+                    entry = routed_handoff.launch(records, path, entry, target, source, destination,
+                                                  approved_destination, title, source_host, _observed_busy)
+    if _observed_busy is None and entry["state"] in {"pending", "queued"}:
         start(records, sender, receipt_id)
-    return _view(records, entry)
+    result = _view(records, entry)
+    if _observed_busy is not None:
+        result.pop("approvals", None)  # Reading an existing native request needs a separate status consent.
+    return result
 
 
 def recover(records, workspace, *, approved_only=False):
@@ -415,8 +483,10 @@ def recover(records, workspace, *, approved_only=False):
     for bucket in buckets:
         for path in (records.home / bucket / sender).glob("handoff_*.json"):
             entry = read_json(path)
-            if (not isinstance(entry, dict) or entry.get("workspace") != scope
-                    or entry.get("state") not in {"pending", "queued"} or entry.get("receipt_id") != path.stem):
+            if not isinstance(entry, dict):
+                continue
+            active = {"pending", "submitted", "needs_approval"} if "requested_destination" in entry else {"pending", "queued"}
+            if (entry.get("workspace") != scope or entry.get("state") not in active or entry.get("receipt_id") != path.stem):
                 continue
             if approved_only and (entry.get("user_approved") is not True or entry.get("sender") != sender):
                 continue

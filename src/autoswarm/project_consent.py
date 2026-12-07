@@ -16,6 +16,7 @@ _ACTIONS = {
     "create_project": "Create this project?",
     "create_thread": "Create a conversation in this project?",
     "continue_thread": "Continue this conversation?",
+    "withdraw_handoff": "Withdraw this waiting handoff?",
     "begin_topic": "Use this conversation to start a project topic?",
     "link_topic": "Link this existing conversation to the topic?",
     "create_topic_thread": "Create a conversation for this topic and send its first message?",
@@ -154,6 +155,7 @@ def confirm(
     prompt: str | None = None, parent: str | Path | None = None, roots: tuple[str, ...] = (), project_id: str | None = None,
     topic_id: str | None = None, conversation_title: str | None = None,
     source_provider: str | None = None, source_thread_id: str | None = None,
+    destination: str | None = None, writer: str | None = None, receipt_id: str | None = None,
 ) -> None:
     """Return only after the user explicitly chooses Allow Once for these details."""
     if action not in _ACTIONS or (not project and not (action == "list_projects" and roots)):
@@ -168,7 +170,8 @@ def confirm(
     fields.extend([("Parent directory", parent), ("Provider", provider),
                    ("Codex project ID", project_id), ("Topic" if "topic" in action else "Title", title),
                    ("Topic ID", topic_id), ("Conversation ID", thread_id), ("Conversation title", conversation_title),
-                   ("From provider", source_provider), ("From conversation", source_thread_id)])
+                   ("From provider", source_provider), ("From conversation", source_thread_id),
+                   ("Destination", destination), ("Current writer", writer), ("Receipt ID", receipt_id)])
     # Quoting keeps newlines in titles and paths from being mistaken for other fields.
     details = "\n".join(f"{label}: {json.dumps(str(value), ensure_ascii=False)}"
                         for label, value in fields if value is not None)

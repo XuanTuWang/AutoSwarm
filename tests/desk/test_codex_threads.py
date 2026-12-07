@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from autoswarm import project_actions
 from autoswarm.desk.codex_threads import find, require_thread
 from autoswarm.records import Records, SwarmError, write_json
 
@@ -62,6 +63,33 @@ class CodexThreadTests(unittest.TestCase):
 
     def requests(self):
         return [json.loads(line) for line in (self.root / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_exec_requires_a_matching_creation_receipt_and_native_visible_row(self):
+        self.workspace.mkdir()
+        sender, call_id = "main_" + "a" * 32, "call_" + "b" * 32
+        target = self.records.call(call_id)
+        task = {"call_id": call_id, "controller_id": sender, "workspace": str(self.workspace), "provider": "codex"}
+        write_json(target / "task.json", task)
+        write_json(target / "result.json", {"native_session_id": "created", "outcome": "completed"})
+        receipt = {"action": "create_thread", "workspace": str(self.workspace), "workspace_identity":
+                   list(project_actions._directory_id(self.workspace)), "sender": sender, "provider": "codex",
+                   "request_id": "create", "call_id": call_id, "title": "Created"}
+        write_json(project_actions._receipt(self.records, sender, "create"), receipt)
+        self.pages({"first": {"data": [{**self.row("created", "Created"), "source": "exec", "projectId": "project-1"},
+                                     {**self.row("unrelated", "Other"), "source": "exec"}]}})
+        self.assertEqual([r["id"] for r in find(self.records, self.workspace)["threads"]], ["created"])
+        self.assertEqual(require_thread(self.records, self.workspace, "created")["id"], "created")
+        self.assertEqual(require_thread(self.records, self.workspace, "created", project_id="project-1")["id"], "created")
+        with self.assertRaises(SwarmError):
+            require_thread(self.records, self.workspace, "created", project_id="project-2")
+        listings = [r["params"] for r in self.requests() if r["method"] == "thread/list"]
+        self.assertTrue(all("exec" in p["sourceKinds"] and p["currentAccountOnly"] for p in listings))
+        write_json(target / "task.json", {**task, "controller_id": "someone-else"})
+        self.assertEqual(find(self.records, self.workspace)["threads"], [])
+        write_json(target / "task.json", task)
+        self.pages({"first": {"data": []}})
+        with self.assertRaises(SwarmError):
+            require_thread(self.records, self.workspace, "created")
 
     def test_project_and_title_search_keeps_duplicates_and_returns_only_metadata(self):
         self.pages({"first": {"data": [self.row("other", "Billing", self.workspace / "nested"),
